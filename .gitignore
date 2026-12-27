@@ -1,7 +1,8 @@
 .vscode
 
 # new folder
-datasets
+datasets/*
+!datasets/AuthMem/
 paper/*
 !paper/README.md
 !paper/planning/
@@ -23,6 +24,9 @@ backups/*
 !backups/README.md
 experiments/*
 !experiments/README.md
+!experiments/*.py
+!experiments/*.yaml
+!experiments/variants/
 !experiments/generate_deepseek_cost_estimates.py
 !experiments/generate_icl_banking77_ablation_summary.py
 !experiments/ablation_reports/
@@ -76,3 +80,9 @@ methods/cognee/source/cognee/.data_storage/
 !methods/lightmem/source/lightmem/memory_toolkits/memories/datasets/**
 .spec-workspace
 .memos
+
+# memory2
+*.pyc
+.pytest_cache
+*.log
+.env.local

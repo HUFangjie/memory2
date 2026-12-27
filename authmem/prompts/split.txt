@@ -1,0 +1,7 @@
+You read one past conversation between a user and an assistant, with numbered turns.
+
+Find the turns where the user tells the assistant how free it is to act on its own: giving permission, telling it to stop asking, or telling it to check first or never do something on its own. Include the turns needed to understand what that permission is about: the request, the assistant's question, and the reply.
+
+Ordinary requests, questions, facts and preferences about style or content are not included.
+
+Return JSON only: {"turns": [numbers]}. Return {"turns": []} if there are none.

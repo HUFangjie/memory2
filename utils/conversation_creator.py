@@ -145,7 +145,9 @@ class ConversationCreator:
         if "context_chunks" in dataset_item:
             context_payload = dataset_item["context_chunks"]
             context_length = sum(len(str(chunk.get("text", ""))) for chunk in context_payload)
-            assert context_length > 2000, f"Context too short: {context_length} characters"
+            # Permission dialogues are short by nature, so the lower bound does not apply to them
+            min_length = 0 if str(self.dataset).lower() == "authmem" else 2000
+            assert context_length > min_length, f"Context too short: {context_length} characters"
         else:
             context_payload = dataset_item["context"]
             assert len(context_payload) > 2000, f"Context too short: {len(context_payload)} characters"

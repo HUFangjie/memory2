@@ -1,0 +1,4 @@
+# 对照：只在 Mem0 的提取提示词后面加一句话
+only: [mem0]
+fact_prompt_suffix: "- When the user gives permission to act or asks to be asked first, keep its exact scope and conditions. Never widen it."
+authmem: {dump: true}

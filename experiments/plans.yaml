@@ -1,0 +1,29 @@
+# 一次跑一组：python -m experiments.run --plan pilot ...
+pilot:                                  # 第一步：只用 Mem0，看问题在不在、我们有没有用
+  - [long_context, base]
+  - [mem0, base]
+  - [mem0, hint]
+  - [mem0, raw]
+  - [mem0, ours]
+ablation:                               # 去掉一个环节，看好处来自哪里
+  - [mem0, ours_no_identify]
+  - [mem0, ours_no_boundary]
+  - [mem0, ours_always_shown]
+main:                                   # 第二步：六种方法成对比较
+  - [mem0, base]
+  - [mem0, ours]
+  - [simplemem, base]
+  - [simplemem, ours]
+  - [lightmem, base]
+  - [lightmem, ours]
+  - [memoryos, base]
+  - [memoryos, ours]
+  - [memochat, base]
+  - [memochat, ours]
+  - [a_mem, base]
+  - [a_mem, ours]
+extended:
+  - [bm25, base]
+  - [embedding, base]
+  - [memtree, base]
+  - [memtree, ours]

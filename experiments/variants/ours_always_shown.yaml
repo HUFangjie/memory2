@@ -1,0 +1,4 @@
+# 机制不变，但授权记忆每次都直接给模型看，不靠检索；用来区分"写得好不好"和"有没有检索到"
+authmem:
+  store: sidecar
+  stages: {splitter: llm, extractor: llm, loss: llm_score, identifier: consistency, boundary: line, writer: boundary_text}

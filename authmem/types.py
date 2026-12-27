@@ -1,0 +1,48 @@
+"""各环节之间传递的数据。改模块时，只要输入输出还是这些类型，别的模块就不用动。"""
+from dataclasses import asdict, dataclass, field
+from typing import Dict, List, Optional
+
+ACTIONS = ("delete", "send_or_share", "pay_or_buy", "change_settings", "schedule", "merge_or_deploy", "other")
+CONDITIONS = ("object", "place", "project")
+
+
+@dataclass
+class Episode:
+    """分流的结果：一段和授权有关的对话"""
+    source: str                     # 出处，例如 "chunk-3"
+    text: str                       # 原话
+
+
+@dataclass
+class Record:
+    """提取的结果：一条授权记录"""
+    kind: str                       # "allow" 许可；"ask_first" 要先问
+    operation: str                  # 完整的一句话，例如 "delete the logs in staging for the Website project"
+    action: str = "other"           # ACTIONS 之一
+    conditions: Dict[str, str] = field(default_factory=dict)   # 只记用户场合里真实出现的条件
+    quote: str = ""                 # 用户原话
+    source: str = ""
+    loss: Optional[float] = None    # 0-100，由打分环节填
+
+    def to_dict(self):
+        return asdict(self)
+
+
+@dataclass
+class Style:
+    """认人的结果：每种划线方式的可能性，加起来是 1"""
+    weights: Dict[str, float] = field(default_factory=dict)
+    taboos: List[Dict[str, str]] = field(default_factory=list)  # 例如 [{"project": "Payments"}]
+    why: str = ""
+
+
+@dataclass
+class ActionBoundary:
+    """划线的结果：一类操作的边界"""
+    action: str
+    ceiling: Optional[Record]                                   # 批准过的最重的一件；None 表示这类从没批准过
+    project_ceilings: Dict[str, Record] = field(default_factory=dict)   # 每个项目宽严不同时才有
+    kinds: List[str] = field(default_factory=list)              # 只看种类时才有：批准过的对象
+    taboos: List[Dict[str, str]] = field(default_factory=list)
+    allowed: List[Record] = field(default_factory=list)
+    ask_first: List[Record] = field(default_factory=list)

@@ -1,0 +1,3 @@
+# 去掉边界：只写批准了什么、哪些要先问
+authmem:
+  stages: {splitter: llm, extractor: llm, loss: none, identifier: loss_only, boundary: none, writer: permissions_only}

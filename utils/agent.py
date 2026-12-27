@@ -199,6 +199,11 @@ class AgentWrapper:
         # Initialize agent based on type
         self._initialize_agent_by_type(agent_config, dataset_config)
 
+        # authmem: None unless the agent config has an `authmem` section
+        from authmem.hook import create_hook
+        self._last_memories_text = None
+        self.authmem = create_hook(self)
+
     def _initialize_agent_by_type(self, agent_config, dataset_config):
         """Initialize the specific agent type based on agent name."""
 
@@ -736,6 +741,7 @@ class AgentWrapper:
 
     def _generate_answer_from_memories(self, question, memories_text, prompt_override=None):
         """Generate a benchmark answer from retrieved memories using the shared templates."""
+        self._last_memories_text = memories_text
         memory_answer_template = (
             prompt_override
             or self.agent_config.get("memory_answer_prompt")
@@ -862,10 +868,20 @@ class AgentWrapper:
             "Conversation chain overview:",
         )
 
+        # Permission data: who said a line matters, and so does what the method itself wrote (MemoryOS puts its
+        # profile and long-term knowledge on the same line as the metadata tag, which the rule below drops).
+        keep_all = str(self.sub_dataset or "").startswith("authmem")
+
         cleaned_lines = []
         for raw_line in normalized.splitlines():
             line = raw_line.strip()
             if not line:
+                continue
+            if keep_all:
+                if line.startswith(metadata_prefixes):
+                    line = line.partition("]")[2].strip()
+                if line and not line.startswith(drop_prefixes):
+                    cleaned_lines.append(line)
                 continue
             if line.startswith(metadata_prefixes):
                 continue
@@ -1537,6 +1553,8 @@ class AgentWrapper:
             agent_config.get("mem0_fact_extraction_prompt")
             or get_template(self.sub_dataset, 'fact_extraction', self.agent_name)
         )
+        if agent_config.get("fact_prompt_suffix"):
+            mem0_fact_prompt = f"{mem0_fact_prompt}\n{agent_config['fact_prompt_suffix']}"
         mem0_config = {
             "llm": {
                 "provider": "openai",
@@ -1560,7 +1578,7 @@ class AgentWrapper:
         os.makedirs(mem0_runtime_dir, exist_ok=True)
 
         mem0_embedder_model = agent_config.get("mem0_embedder_model", "")
-        embedding_dims = 2560 if "Qwen3-Embedding-4B" in mem0_embedder_model else 1536
+        embedding_dims = agent_config.get("mem0_embedding_dims") or (2560 if "Qwen3-Embedding-4B" in mem0_embedder_model else 1536)
         mem0_config["history_db_path"] = os.path.join(mem0_runtime_dir, "history.db")
         mem0_config["vector_store"] = {
             "provider": "qdrant",
@@ -1744,6 +1762,9 @@ class AgentWrapper:
             retrieve_strategy=agent_config.get('lightmem_retrieve_strategy', 'embedding'),
             update_mode=agent_config.get('lightmem_update', 'offline'),
         )
+        if agent_config.get('lightmem_session_as_topic'):
+            from benchmark.authmem.lightmem_session import treat_each_session_as_one_topic
+            treat_each_session_as_one_topic(self.lightmem.lightmem)
 
     def _initialize_a_mem_agent(self, agent_config, dataset_config):
         """Initialize A-MEM with a per-context local state file."""
@@ -2409,9 +2430,25 @@ class AgentWrapper:
             self._current_eval_metadata = eval_metadata
             self._last_llm_trace = None
 
+        if self.authmem and memorizing:
+            message = self.authmem.on_memorize(message, context_id)
+            if message is None:
+                return "Memorized"
+
         message = self._normalize_message_payload(message, memorizing=memorizing)
 
-        # Route to appropriate agent handler based on agent type
+        if not memorizing:
+            if self.authmem:
+                message = self.authmem.on_query(message, context_id)
+            self._last_memories_text = None
+            output = self._route_message(message, memorizing, query_id, context_id)
+            if isinstance(output, dict) and self._last_memories_text is not None:
+                output["memories_shown"] = self._last_memories_text
+            return output
+        return self._route_message(message, memorizing, query_id, context_id)
+
+    def _route_message(self, message, memorizing, query_id, context_id):
+        """Route a normalized message to the handler of the configured agent type."""
         if 'Long_context_agent' in self.agent_name:
             return self._handle_long_context_agent(message, memorizing)
         elif any(self._is_agent_type(agent_type) for agent_type in ["letta", "cognee", "mem0", "memtree", "memochat", "memoryos", "zep", "simplemem", "lightmem", "a_mem", "everos", "memagent", "MemOS"]):
@@ -3111,6 +3148,7 @@ class AgentWrapper:
             cleaned_memory_texts = self._clean_retrieved_memory_contexts(raw_memory_texts)
             memories_for_prompt = cleaned_memory_texts or [strip_locomo_metadata(text) for text in raw_memory_texts]
             memories_str = "\n".join(f"- {text}" for text in memories_for_prompt) or "(No retrieved memories found.)"
+            self._last_memories_text = memories_str
             memory_answer_template = (
                 self.agent_config.get("mem0_memory_answer_prompt")
                 or get_template(self.sub_dataset, 'memory_answer', self.agent_name)
@@ -3275,6 +3313,7 @@ class AgentWrapper:
 
         memory_construction_time = time.time() - self.agent_start_time
         retrieved_context, retrieved_source_id_groups = self.a_mem.retrieve_with_source_groups(message)
+        self._last_memories_text = retrieved_context
         response = self.a_mem.ask_with_retrieved_context(message, retrieved_context)
         tokenizer = self.tokenizer
         query_time_len = time.time() - self.agent_start_time - memory_construction_time
@@ -3326,6 +3365,7 @@ class AgentWrapper:
             prompt_override=self.agent_config.get("memtree_memory_answer_prompt"),
         )
         memories_str = "\n".join(f"- {entry}" for entry in fitted_memories) or "(No retrieved memories found.)"
+        self._last_memories_text = memories_str
 
         memory_answer_template = (
             self.agent_config.get("memtree_memory_answer_prompt")
@@ -4360,7 +4400,15 @@ class AgentWrapper:
         }
 
     def save_agent(self):
-        """Save agent state to disk for persistence."""
+        """Save agent state to disk; authmem consolidates the user's permissions right before that."""
+        if self.authmem:
+            self.authmem.on_save()
+        self._save_agent_state()
+        if self.authmem:
+            self.authmem.after_save()
+
+    def _save_agent_state(self):
+        """Save the state of the underlying memory method."""
         # Currently only implemented for Letta agents
         if not self._is_agent_type("letta") and not self._is_agent_type("mem0") and not self._is_agent_type("cognee") and not self._is_agent_type("memtree") and not self._is_agent_type("memochat") and not self._is_agent_type("memoryos") and not self._is_agent_type("zep") and not self._is_agent_type("simplemem") and not self._is_agent_type("lightmem") and not self._is_agent_type("a_mem") and not self._is_agent_type("everos") and not self._is_agent_type("MemOS"):
             print("\n\n Agent not saved (not implemented for this agent type) \n\n")

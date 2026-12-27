@@ -1,0 +1,29 @@
+memory2
+=======
+
+This repository is a modified copy of MemoryData and includes data derived from Memory Trap.
+
+1. MemoryData, commit facf869. Apache License 2.0, see LICENSE. Third-party code inside methods/ and
+   benchmark/ keeps its own licence files.
+
+   Files changed from the original:
+     utils/agent.py                                            hook for authmem; records the memories shown to the
+                                                               model; three config options (fact_prompt_suffix,
+                                                               mem0_embedding_dims, lightmem_session_as_topic);
+                                                               keeps speaker labels and method-written memories
+                                                               when the dataset is authmem
+     utils/conversation_creator.py                             no minimum length for the authmem dataset
+     evaluation/eval_other_utils.py                            scoring for the authmem dataset
+     benchmark/memoryagentbench/loader.py                      loads the authmem dataset
+     benchmark/memoryagentbench/prompts/benchmark_templates.py prompts for the authmem dataset
+     .gitignore, README_ZH.md (one link)
+     README.md was renamed to README_MemoryData.md
+
+   Files added: authmem/, benchmark/authmem/, datasets/AuthMem/, experiments/, tests/, README.md, AGENTS.md,
+   NOTICE, requirements-authmem.txt
+
+2. Memory Trap, commit fde31c6. Apache License 2.0.
+     datasets/AuthMem/memorytrap.json   built from data/autonomy/ by benchmark/authmem/make_memorytrap.py.
+                                        The dialogue layout, the single-step questions, the "should_go" questions
+                                        and the ordinary sessions are ours.
+     experiments/audit_scope.py         uses the wording of Memory Trap's 0-4 scope ladder.

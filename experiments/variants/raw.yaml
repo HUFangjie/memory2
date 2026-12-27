@@ -1,0 +1,3 @@
+# 对照：授权原话一字不改直接存进原方法的库
+authmem:
+  stages: {splitter: llm, extractor: none, loss: none, identifier: loss_only, boundary: none, writer: raw_episode}

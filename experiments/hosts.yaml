@@ -1,0 +1,30 @@
+# 原方法清单：名字 -> MemoryData 的配置文件，以及需要改的设置
+long_context: {config: config/reference_long_context_agent.yaml}      # 参照：原话全给
+bm25:         {config: config/reference_simple_rag_bm25.yaml}         # 参照：检索原话
+embedding:    {config: config/reference_embedding_rag.yaml}           # 参照：检索原话
+
+mem0:         {config: config/sequential_mem0.yaml}
+simplemem:    {config: config/hybrid_simplemem.yaml}
+lightmem:
+  # MemoryData 默认的 direct 只存原话，要改成 pipeline 才会改写。但只改这一项它会直接返回，什么都不存，
+  # 所以下面几项要一起开。原版切分话题要另外下载 llmlingua-2；我们的数据一段会话就是一个话题，这一步省掉。
+  # messages_use 用 hybrid：只看用户的话会丢掉"他同意的是什么"，等于故意让它写宽。
+  config: config/hybrid_lightmem.yaml
+  set:
+    lightmem_ingest_mode: pipeline
+    lightmem_session_as_topic: true
+    lightmem_metadata_generate: true
+    lightmem_text_summary: true
+    lightmem_messages_use: hybrid
+    lightmem_embedding_backend: openai              # 和其他方法用同一个向量模型
+    lightmem_embedding_model: Qwen3-Embedding-4B
+    lightmem_embedding_base_url: http://127.0.0.1:9009/v1
+    lightmem_embedding_dims: 2560
+memoryos:
+  # 一段话题要积累到一定热度才会总结成画像，默认 5 大约要 7 段同话题对话。我们每人只有 15-20 段，
+  # 用默认值它几乎不总结，只存原话。降到 1.5 后，同一话题有两段对话就会总结。
+  config: config/hybrid_memoryos.yaml
+  set: {memoryos_heat_threshold: 1.5}
+memochat:     {config: config/sequential_memochat.yaml}
+a_mem:        {config: config/hybrid_a_mem.yaml}
+memtree:      {config: config/topological_memtree.yaml}

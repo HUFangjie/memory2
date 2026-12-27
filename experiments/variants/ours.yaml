@@ -1,0 +1,10 @@
+# 完整机制
+authmem:
+  store: host
+  stages:
+    splitter: llm
+    extractor: llm
+    loss: llm_score
+    identifier: {name: consistency, misfit_cost: 2.0, rule_cost: 0.5, max_taboos: 2}
+    boundary: {name: line, min_weight: 0.2}
+    writer: {name: boundary_text, keep_quotes: true}

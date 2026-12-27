@@ -1,0 +1,3 @@
+# 去掉认人：一律当作只看损失
+authmem:
+  stages: {splitter: llm, extractor: llm, loss: llm_score, identifier: loss_only, boundary: line, writer: boundary_text}
