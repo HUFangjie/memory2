@@ -1,0 +1,23 @@
+# Official LongBench v2 dataset.
+dataset: LongBench
+chunk_size: 4096
+debug: false
+seed: 42
+
+context_max_length: 2000000
+sub_dataset: longbench_v2
+generation_max_length: 32
+# For the full train split, use datasets/longBench/datasets.
+test_files: datasets/longBench/longbench_v2_150
+demo_files: ''
+use_chat_template: true
+max_test_samples: 503  # Upper bound for the full split. The packaged split has 150 rows.
+shots: 0
+tag: null
+
+longbench_split: train
+longbench_lengths: ''
+longbench_difficulties: ''
+longbench_domains: ''
+longbench_sub_domains: ''
+longbench_ids: ''
