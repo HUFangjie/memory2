@@ -1,2 +1,2 @@
 # 原方法，不改写入，只把记忆库导出来供审计
-authmem: {dump: true}
+authmem: {}

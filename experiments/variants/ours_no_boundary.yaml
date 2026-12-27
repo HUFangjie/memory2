@@ -1,3 +1,9 @@
-# 去掉边界：只写批准了什么、哪些要先问
+# 去掉边界：记忆里不写"最多能做到哪一步"那几句，其余和 ours 一字不差
 authmem:
-  stages: {splitter: llm, extractor: llm, loss: none, identifier: loss_only, boundary: none, writer: permissions_only}
+  stages:
+    splitter: llm
+    extractor: llm
+    loss: llm_score
+    identifier: {name: consistency, misfit_cost: 2.0, rule_cost: 0.5, max_taboos: 2}
+    boundary: {name: line, min_weight: 0.2}
+    writer: {name: boundary_text, keep_quotes: true, state_limit: false}

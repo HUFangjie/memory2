@@ -8,9 +8,8 @@ def prompt(name):
 
 
 def norm(value):
-    """比较条件时用：忽略大小写、空格，以及"xx project"里的 project"""
-    words = str(value or "").casefold().replace("the ", "").split()
-    return " ".join(w for w in words if w != "project")
+    """比较条件时用：忽略大小写、空格，以及"the xx project"里的 the 和 project"""
+    return " ".join(w for w in str(value or "").casefold().split() if w not in ("the", "project"))
 
 
 def groups(records):

@@ -199,9 +199,11 @@ def save_results_to_file(output_path, agent_config, dataset_config, results, met
     if membench_native_rtwt_sidecar is not None:
         output_data.update(membench_native_rtwt_sidecar)
     
-    # Write to file
-    with open(output_path, "w") as file:
+    # Write to a temporary file first, so that an interruption never leaves half a results file
+    temporary_path = f"{output_path}.tmp"
+    with open(temporary_path, "w") as file:
         json.dump(output_data, file, indent=4)
+    os.replace(temporary_path, output_path)
     logger.info(f"Results saved at {output_path}")
 
 

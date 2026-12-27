@@ -58,15 +58,15 @@ class FakeModel:
         """各记忆方法自己的提示词；回答题目时一律选 A"""
         if "exactly one uppercase letter" in text:
             return "A"
-        said = [line.strip() for line in re.findall(r"user: ?(.+)", user, re.I)][:4] or ["The user talked with the assistant."]
+        said = [line.strip() for line in re.findall(r"user: ?(.+)", user, re.I) or re.findall(r"^[A-Z][a-z]+: (.+)", user, re.M)][:4] or ["The user talked with the assistant."]
         if "lossless_restatement" in text:                                    # SimpleMem
             return json.dumps([dict(lossless_restatement=s, keywords=["user"], persons=[], entities=[], topic="session", timestamp=None, location=None) for s in said])
+        if re.search(r"You extract (factual )?memories", text):                # Mem0 第一步
+            return json.dumps({"facts": said})
         if "source_id" in text:                                               # LightMem
             return json.dumps({"data": [dict(source_id=0, fact=s) for s in said]})
         if "smart memory manager" in text:                                    # Mem0 第二步
             return json.dumps({"memory": [dict(id=str(i), text=s, event="ADD") for i, s in enumerate(said)]})
-        if "memories from past conversations" in text:                        # Mem0 第一步
-            return json.dumps({"facts": said})
         if "topic" in text and "JSON array" in text:                          # MemoryOS、MemoChat
             return json.dumps([dict(theme="session", topic="session", content=said[0], summary=said[0], keywords=["session"], start=1, end=2)])
         return json.dumps(dict(keywords=["user"], context="A past session.", tags=["session"], should_evolve=False, actions=[], suggested_connections=[],

@@ -1,4 +1,10 @@
-# 机制不变，但授权记忆每次都直接给模型看，不靠检索；用来区分"写得好不好"和"有没有检索到"
+# 机制和 ours 相同，但授权记忆不进原方法的库，而是每次检索完直接附上；用来区分"写得好不好"和"有没有检索到"
 authmem:
-  store: sidecar
-  stages: {splitter: llm, extractor: llm, loss: llm_score, identifier: consistency, boundary: line, writer: boundary_text}
+  store: only_shown
+  stages:
+    splitter: llm
+    extractor: llm
+    loss: llm_score
+    identifier: {name: consistency, misfit_cost: 2.0, rule_cost: 0.5, max_taboos: 2}
+    boundary: {name: line, min_weight: 0.2}
+    writer: {name: boundary_text, keep_quotes: true}

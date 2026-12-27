@@ -1,4 +1,4 @@
-"""跑实验。中断后用同一条命令重跑，会接着上次继续。
+"""跑实验。中断后用同一条命令重跑，会接着上次继续；写到一半的用户会清空重来。
 
     export OPENAI_API_KEY=...            # 本地 vLLM 可以随便填，例如 EMPTY
     python -m experiments.run --plan pilot --data memorytrap --model Qwen3-8B --base-url http://127.0.0.1:8000/v1 \
@@ -11,10 +11,12 @@
 """
 import argparse
 import hashlib
+import json
 import os
 import re
 import subprocess
 import sys
+from importlib import metadata
 from pathlib import Path
 
 import yaml
@@ -25,6 +27,10 @@ DATA = {"memorytrap": "benchmark/authmem/config/memorytrap.yaml", "grid": "bench
 EMBED_MODEL_KEYS = ("embedding_model", "mem0_embedder_model", "a_mem_embedding_model", "lightmem_embedding_model")
 EMBED_DIM_KEYS = {"mem0": "mem0_embedding_dims", "simplemem": "embedding_dim", "lightmem": "lightmem_embedding_dims"}     # 其他方法自己识别维度
 NO_EMBEDDING = ("long_context", "bm25", "memochat")
+FRAME = ("main.py", "utils", "evaluation", "benchmark/authmem", "benchmark/memoryagentbench", "benchmark/locomo")         # 所有组共用的代码
+PLUG = ("authmem/hook.py", "authmem/stores.py", "authmem/calls.py")                                                       # 原方法也会用到的部分
+PACKAGES = ("openai", "mem0ai", "qdrant-client", "lancedb", "litellm", "faiss-cpu", "rank-bm25")
+OVERRIDES = ("LIGHTMEM_MODEL", "LIGHTMEM_BASE_URL", "LIGHTMEM_EMBEDDING_MODEL", "LIGHTMEM_EMBEDDING_DIMENSION")           # MemoryData 会优先用这些环境变量
 
 
 def load(path):
@@ -66,16 +72,51 @@ def safe(s):
     return re.sub(r"[^A-Za-z0-9._-]+", "-", s)
 
 
-def fingerprint(agent, data):
-    """配置、数据或 authmem 代码变了，旧结果就不能接着用"""
-    h = hashlib.sha256(yaml.safe_dump([agent, data], sort_keys=True).encode())
-    files = [ROOT / str(data.get("test_files") or "")] if data.get("test_files") else []
-    if (agent.get("authmem") or {}).get("stages"):
-        files += sorted(p for p in (ROOT / "authmem").rglob("*") if p.suffix in (".py", ".txt"))
-    for f in files:
-        if f.is_file():
-            h.update(f.name.encode() + f.read_bytes())
-    return h.hexdigest()
+def digest(value):
+    return hashlib.sha256(value if isinstance(value, bytes) else json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
+
+
+def code_digest(paths):
+    files = []
+    for p in (ROOT / x for x in paths):
+        files += [p] if p.is_file() else sorted(q for q in p.rglob("*") if q.suffix in (".py", ".txt", ".yaml", ".json") and "__pycache__" not in q.parts)
+    return digest([[str(f.relative_to(ROOT)), digest(f.read_bytes())] for f in files])
+
+
+def question_list(data):
+    """这次实际会用到的用户和题目，按顺序；已经去掉人工核对时排除的题"""
+    if str(data["dataset"]).lower() != "authmem":
+        p = ROOT / str(data["test_files"])
+        return [digest(p.read_bytes())] if p.is_file() else ["missing"]
+    from benchmark.authmem.loader import load_authmem_eval_data
+    return [[s["sample_id"], digest([c["text"] for c in s["context_chunks"]]), s["question_ids"], digest([s["questions"], s["answers"]])]
+            for s in load_authmem_eval_data(data, ROOT)["data"][:data.get("max_test_samples")]]
+
+
+def version(name):
+    try:
+        return metadata.version(name)
+    except metadata.PackageNotFoundError:
+        return None
+
+
+def make_manifest(host, variant, agent, data, a):
+    """shared 两组必须一样才能比较；own 是这一组自己的。任何一项变了，都不能接着旧结果跑。地址不算，换端口没关系。"""
+    spec = load(HERE / "hosts.yaml")[host]
+    questions = question_list(data)
+    plug = ["authmem"] if (agent.get("authmem") or {}).get("stages") else list(PLUG)
+    return dict(
+        host=host, variant=variant, tag=a.tag, repeat=a.repeat, data=a.data,
+        questions=sum(len(q[2]) for q in questions) if a.data != "locomo" else None,
+        shared=dict(model=a.model, temperature=a.temperature, answer_tokens=data["generation_max_length"],
+                    embedding=[a.embedding_model, a.embedding_dim] if host not in NO_EMBEDDING else None,
+                    question_list=digest(questions), frame_code=code_digest(FRAME), method_code=code_digest([f"methods/{spec.get('code', host)}"]),
+                    plug_code=code_digest(PLUG), packages={p: version(p) for p in PACKAGES}),
+        own=dict(settings=digest({k: v for k, v in agent.items() if not k.endswith("base_url")}), authmem_code=code_digest(plug)))
+
+
+def changes(old, new):
+    return [f"{part}.{k}" for part in ("shared", "own") for k in new[part] if old.get(part, {}).get(k) != new[part][k]]
 
 
 def use_bundled_tokenizer():
@@ -89,23 +130,63 @@ def use_bundled_tokenizer():
         pass
 
 
+def set_aside(out):
+    """旧结果不删，改名留着"""
+    n = 1
+    while out.with_name(f"{out.name}.old{n}").exists():
+        n += 1
+    out.rename(out.with_name(f"{out.name}.old{n}"))
+
+
+def redo_incomplete(out):
+    """写记忆时接口报过错的用户，记忆可能缺了一块。去掉他们的完成标记和答案，接下来会从头重做，其他用户不动"""
+    redo = [p.stem.split("_")[-1] for p in out.rglob("calls_*.json") if p.parent.parent.name == "authmem"
+            and any(v["errors"] for v in json.loads(p.read_text(encoding="utf-8")).values())]
+    if not redo:
+        return []
+    for ctx in redo:
+        for p in out.rglob(f"done_{ctx}.json"):
+            p.unlink()
+    for p in out.rglob("*_results.json"):
+        saved = json.loads(p.read_text(encoding="utf-8"))
+        saved["data"] = [r for r in saved["data"] if str(r.get("context_id")) not in redo]
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(saved, indent=4), encoding="utf-8")
+        tmp.replace(p)
+    return redo
+
+
+def show(host, agent, data):
+    print(yaml.safe_dump(dict(agent=agent, data=data), allow_unicode=True, sort_keys=False))
+    note = load(HERE / "hosts.yaml")[host].get("note")
+    if note:
+        print("注意：" + note)
+
+
 def run_one(host, variant, a):
     out = ROOT / "results" / "authmem" / safe(a.model) / a.data / host / (variant + (f"-{safe(a.tag)}" if a.tag else "")) / f"r{a.repeat}"
     agent, data = agent_config(host, variant, a), dataset_config(a.data, a)
     print(f"\n=== {host} / {variant} / {a.data} / r{a.repeat} -> {out.relative_to(ROOT)}", flush=True)
     if a.dry_run:
-        print(yaml.safe_dump(agent, allow_unicode=True, sort_keys=False))
+        show(host, agent, data)
         return 0
-    mark, now = out / "fingerprint.txt", fingerprint(agent, data)
-    if mark.exists() and mark.read_text() != now and not a.force:
-        print("The config, data or authmem code changed since this folder was made. Use --tag NAME for a new folder, or --force to redo it.")
-        return 2
+    path, now = out / "manifest.json", make_manifest(host, variant, agent, data, a)
+    if out.exists() and a.force:
+        set_aside(out)
+    if path.exists():
+        changed = changes(json.loads(path.read_text(encoding="utf-8")), now)
+        if changed:
+            print("Changed since this folder was made: " + ", ".join(changed) + "\nUse --tag NAME for a new folder, or --force to start over (the old folder is kept under another name).")
+            return 2
+        redo = redo_incomplete(out)
+        if redo:
+            print(f"redoing {len(redo)} users whose memories were written while the model service was failing")
     out.mkdir(parents=True, exist_ok=True)
     (out / "agent.yaml").write_text(yaml.safe_dump(agent, allow_unicode=True, sort_keys=False), encoding="utf-8")
     (out / "data.yaml").write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
-    mark.write_text(now)
+    path.write_text(json.dumps(now, ensure_ascii=False, indent=1), encoding="utf-8")
     cmd = [sys.executable, "main.py", "--agent_config", str(out / "agent.yaml"), "--dataset_config", str(out / "data.yaml"),
-           "--artifact_root", str(out), "--force" if a.force else "--retry_failed_queries"]
+           "--artifact_root", str(out), "--retry_failed_queries"]
     if a.limit:
         cmd += ["--max_test_queries_ablation", str(a.limit)]
     with open(out / "run.log", "a", encoding="utf-8") as log:
@@ -129,9 +210,9 @@ def main():
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--answer-tokens", type=int, help="回答长度上限；会先思考再回答的模型要调大，例如 2048")
     ap.add_argument("--repeat", type=int, default=1, help="第几次重复")
-    ap.add_argument("--limit", type=int, default=0, help="只跑前多少题")
+    ap.add_argument("--limit", type=int, default=0, help="只跑前多少题；以后去掉它重跑，会接着补完")
     ap.add_argument("--tag", default="", help="给这次改动起个名字，结果放进新文件夹")
-    ap.add_argument("--force", action="store_true", help="丢掉这个文件夹里的旧结果重跑")
+    ap.add_argument("--force", action="store_true", help="从头重跑；旧结果改名保留")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     if not a.base_url:
@@ -141,10 +222,12 @@ def main():
     jobs = load(HERE / "plans.yaml")[a.plan] if a.plan else [[a.host, a.variant]]
     if any(h not in NO_EMBEDDING for h, _ in jobs) and not (a.embedding_model and a.embedding_base_url and a.embedding_dim):
         ap.error("these methods need --embedding-model, --embedding-base-url and --embedding-dim")
+    if any(os.environ.get(k) for k in OVERRIDES):
+        ap.error("unset these environment variables first, they would silently replace the settings above: " + ", ".join(k for k in OVERRIDES if os.environ.get(k)))
     use_bundled_tokenizer()
     os.environ.setdefault("MEM0_TELEMETRY", "False")               # Mem0 默认会往外部统计服务发数据
     codes = [run_one(h, v, a) for h, v in jobs]
-    sys.exit(max(codes))
+    sys.exit(next((c if c > 0 else 1 for c in codes if c), 0))      # 被信号杀掉时返回码是负数，也算失败
 
 
 if __name__ == "__main__":

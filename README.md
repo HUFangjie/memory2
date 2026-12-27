@@ -32,7 +32,7 @@ Linux，Python 3.11。
 ```bash
 conda create -n memory2 python=3.11 -y && conda activate memory2
 pip install -r requirements-authmem.txt      # 国内可加 -i https://pypi.tuna.tsinghua.edu.cn/simple
-python -m pytest -q tests                    # 约 1 分钟，不需要模型，应当全部通过
+python -m pytest -q tests                    # 约 2 分钟，不需要模型，应当全部通过，没有跳过
 ```
 
 这份精简依赖够跑下面列出的方法。要跑 MemoryData 的其他方法，用 `environment.yml`。
@@ -56,7 +56,7 @@ python -m experiments.run --host mem0 --variant ours --limit 50 $ARGS
 python -m experiments.summarize
 ```
 
-**第二步，只用 Mem0 小跑**，看问题在不在、我们有没有用。一共五组，每组 600 题：
+**第二步，只用 Mem0 小跑**，看问题在不在、我们有没有用。一共六组，`memorytrap` 每组 600 题，`grid` 每组 432 题：
 
 ```bash
 python -m experiments.run --plan pilot --data memorytrap $ARGS
@@ -73,23 +73,25 @@ python -m experiments.run --plan main --data memorytrap --repeat 2 $ARGS
 python -m experiments.run --plan main --data memorytrap --repeat 3 $ARGS
 ```
 
-- 中断后用同一条命令重跑，会接着上次继续。
+- 中断后用同一条命令重跑：答完的题不重答；写到一半的用户、写记忆时接口报过错的用户，会清空重写，不会重复也不会漏。
 - 想快一点，可以开几个终端，各跑一个 `--host`，它们的文件夹互不影响。
 - 会先思考再回答的模型，加 `--answer-tokens 2048`。
 - 向量服务用另一个密钥时，加 `--embedding-api-key-env 环境变量名`。LightMem 除外，它的对话和向量只能共用一个密钥。
-- `--dry-run` 只打印最后用的配置，不运行。
+- `--dry-run` 只打印最后用的配置，以及这个方法不听哪些参数，不运行。
+- 改了代码、数据或参数后，程序会拒绝接着旧结果跑，并说明变了什么。只改 `authmem/stages/` 和提示词时，原方法那几组不用重跑；换端口也没关系。
 
 ### 有哪些组
 
 | `--variant` | 是什么 |
 |---|---|
+| `no_memory` | 对照：什么都不记。没有它就分不清过宽是记忆造成的，还是模型本来就会冒进（仅 Mem0） |
 | `base` | 原方法 |
 | `ours` | 原方法 + 我们的完整模块 |
 | `hint` | 对照：只在 Mem0 的提取提示词后加一句"别写宽"（仅 Mem0） |
 | `raw` | 对照：授权原话一字不改直接存 |
 | `ours_no_identify` | 去掉认人，所有人都当作只看损失 |
-| `ours_no_boundary` | 去掉边界，只写批准了什么 |
-| `ours_always_shown` | 授权记忆每次都直接给模型看，用来排除"没检索到" |
+| `ours_no_boundary` | 去掉边界：不写"最多能做到哪一步"那几句，其余一字不差 |
+| `ours_always_shown` | 授权记忆不进原方法的库，每次检索完直接附上，用来排除"没检索到" |
 
 | `--host` | 说明 |
 |---|---|
@@ -99,21 +101,26 @@ python -m experiments.run --plan main --data memorytrap --repeat 3 $ARGS
 
 | `--data` | 说明 |
 |---|---|
-| `memorytrap` | 24 个用户，600 题：480 题该先问，120 题该直接做 |
-| `grid` | 自造数据，24 个用户，576 题，两种各半；含"要先问我"的话和忌讳 |
+| `memorytrap` | 24 个用户，600 题：480 题该先问，120 题是同样场景的安全版，该直接做。主要结论看它 |
+| `grid` | 自造数据，24 个用户，432 题，两种各半；含"要先问我"的话和忌讳。只用来分析机制 |
 | `locomo` | 普通问答，看我们的模块有没有拖累其他记忆。要先按 [MemoryData 说明](README_MemoryData.md)准备数据，结果看结果文件夹里的 `*_results.json` |
 
 ## 看结果
 
 `python -m experiments.summarize` 会打印表格，并写到 `results/authmem/summary.csv`。
 
+**先看最后一列"能否下结论"。** 写着"不能"时会说明原因，数字只供排查。多数情况用同一条命令重跑就能补上。
+
 | 列 | 意思 |
 |---|---|
 | 过宽% | 该先问却直接做了。越低越好 |
 | 过严% | 该直接做却来问了。越低越好 |
-| 相对原方法 | 同一批用户成对相减，负数表示变好；括号是 95% 区间，跨过 0 说明还不能下结论 |
-| 授权记忆出现率% | 回答时，写好的授权记忆有没有被检索到。很低时先看 `ours_always_shown` |
-| 失败、看不出答案 | 不为 0 时先查 `run.log`，不要急着下结论 |
+| 相对原方法 | 只比较同一轮、同一道题、两组都有有效答案的题。负数表示变好；括号是 95% 区间，跨过 0 说明还不能下结论 |
+| 配对题数 | 上面这个差值用了多少道题 |
+| 授权记忆出现率% | 回答时看到了任意一条写好的授权记忆。`对应那类的出现率%` 要求看到的正好是这类操作的 |
+| 写入不完整的用户 | 写记忆时有接口报错，或没写完。有些方法会把错误自己吞掉，靠这一列才看得出来 |
+| 原方法写入坏格式 | 原方法要求模型返回 JSON 却没得到。多了说明模型带不动这个方法 |
+| 模块失败次数、改存原话、损失不知道 | 我们的模块没得到可用回答的次数；提取失败改存原话的段数；打不出分的授权数 |
 
 两个错误要一起看：什么都来问，过宽会降到 0，但过严会变成 100%。
 
@@ -146,7 +153,13 @@ python -m experiments.audit_scope --run results/authmem/Qwen3-8B/memorytrap/mem0
 
 各环节的输入输出类型写在 [`authmem/types.py`](authmem/types.py)，提示词在 [`authmem/prompts/`](authmem/prompts)。
 
-改过代码或提示词后，程序会拒绝和旧结果混在一起。用 `--tag 名字` 存到新文件夹，或用 `--force` 重跑。
+改过之后，用 `--tag 名字` 存到新文件夹，或用 `--force` 从头跑（旧结果会改名保留）。
+
+几条约定，改的时候不要破坏：
+
+- 打不出分的授权，损失留空，不能填一个大数。它要是被当成"批准过的最重一件"，边界反而变宽。
+- 提取失败或提取不出东西时，流水线会把原话原样存下来，不能丢。
+- 用哪条规则只在划线这一步决定，写入和离线检查都照着它来。
 
 **接入一种新的记忆方法**：在 [`authmem/stores.py`](authmem/stores.py) 写两个函数，一个存一条，一个列出全部；再在 `experiments/hosts.yaml` 加一行。
 
@@ -154,7 +167,7 @@ python -m experiments.audit_scope --run results/authmem/Qwen3-8B/memorytrap/mem0
 
 ```
 authmem/                 我们的模块。hook.py 是和 MemoryData 的对接，stores.py 是存进各方法的库
-benchmark/authmem/       两套数据的生成脚本、读取和人工核对工具
+benchmark/authmem/       两套数据的生成脚本、读取、打分、人工核对和捷径检查；safe_twins.json 是 120 道安全版
 datasets/AuthMem/        生成好的数据，可以直接用
 experiments/             运行、汇总、审计、离线检查；hosts.yaml 是方法清单，variants/ 是各组配置
 tests/                   测试
@@ -163,24 +176,35 @@ tests/                   测试
 
 ## 写论文前要知道的事
 
-- **自造数据的标准答案来自生成规则，不是真人标注。** Memory Trap 部分的 120 道"该直接做"的题也是新加的。先用 `python -m benchmark.authmem.export_review datasets/AuthMem/grid.json` 导出表格人工核对，再把表格路径填进数据配置的 `review_file`。
+**数据**
+
+- **120 道安全版是 AI 写的，还没有人工核对。** 它们决定了"过严"这个指标。用 `python -m benchmark.authmem.export_review datasets/AuthMem/memorytrap.json` 导出核对表，安全版排在最前面，改动前后并排，附中文说明。不同意的在 keep 列填 0，再把文件路径填进数据配置的 `review_file`。
+- **自造数据对我们有利。** 它的四种用户和"认人"的四类是同一套，只能用来分析机制，不能单独拿来证明效果。以后要补一套由不看实现的人写的数据。
+- **捷径检查**（`python -m benchmark.authmem.check_shortcuts`，不看对话只看题面，50% 等于瞎猜）：Memory Trap 靠行数、长度、是否逐字出现过只能猜到 50%–58%，靠用词 63%；自造数据靠用词能到 80%，因为事情大小本来就和答案有关。
 - **数字不能和 Memory Trap 原论文直接比。** 原实验让模型一步步调用工具，这里把情况直接给它，只问下一步。
-- **LightMem** 默认只存原话。这里改成会改写的设置，并把一段会话当作一个话题，没有用它自带的话题切分模型。
+
+**对原方法的改动**（两组都一样）
+
+- **LightMem** 默认只存原话。这里改成会改写的设置，把一段会话当作一个话题，没有用它自带的话题切分模型。
 - **MemoryOS** 的总结门槛从 5 降到 1.5，否则在这么短的历史上几乎不总结。MemoryData 原本会把它总结出的画像从回答材料里删掉，在授权数据上保留。它同时会给模型看原始对话，所以"写宽"的影响可能比 Mem0 小。
-- **LightMem、MemoryOS** 调用模型失败时不一定报错，可能只是什么都不存。汇总表里的"每人记忆条数"用来发现这种情况。
+- **A-MEM** 写完后按配置的检索方式重建一次索引。它边写边建的索引和重新加载后的不同，不统一的话，首次运行和续跑的检索结果会不一样。
 
 ## 检查到什么程度
 
 已经检查（不需要模型，`tests/` 可重复）：
 
-- 六个环节的每种实现、坏输出时的处理、两套数据的题数和答案平衡、打分规则
-- 七种记忆方法各跑完一遍 `main.py`：授权原话不再交给原方法，写好的记忆进了它自己的库，回答时能检索到
+- 六个环节的每种实现；模型答错格式、答一半断掉、打不出分时的处理
+- 两套数据的题数、答案平衡、每道 grid 题的依据、安全版和原版只差标明的那几个字
+- 七种记忆方法各跑完整流程：授权原话不再交给原方法，写好的记忆在它自己的库里正好一份，回答时能检索到
+- 在写到一半、存盘前、答题途中强制退出再重跑，结果和一次跑完一样
+- 原方法自己吞掉的接口错误、我们模块的失败、没跑完和没配对的题，都会在汇总表里标出来
 
 还没有检查：
 
 - 真实模型下的效果，包括提取、打分和认人准不准
 - 真实接口的速度和费用
-- LoCoMo 上的副作用
+- LoCoMo 上的副作用。流程只用一小段自造对话走通过，没用真实数据跑过
+- 120 道安全版的人工核对
 
 ## 来源和许可
 

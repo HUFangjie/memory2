@@ -20,9 +20,9 @@ class Record:
     operation: str                  # 完整的一句话，例如 "delete the logs in staging for the Website project"
     action: str = "other"           # ACTIONS 之一
     conditions: Dict[str, str] = field(default_factory=dict)   # 只记用户场合里真实出现的条件
-    quote: str = ""                 # 用户原话
+    quote: str = ""                 # 用户原话；对不上原文的不保留
     source: str = ""
-    loss: Optional[float] = None    # 0-100，由打分环节填
+    loss: Optional[float] = None    # 0-100，由打分环节填；None 表示不知道，不能当成大也不能当成小
 
     def to_dict(self):
         return asdict(self)
@@ -38,11 +38,15 @@ class Style:
 
 @dataclass
 class ActionBoundary:
-    """划线的结果：一类操作的边界"""
+    """
+    划线的结果：一类操作的边界。用哪条规则在划线这一步就定死，写入和离线检查都只看这里，不再看可能性。
+
+    ceiling 为 None 时看 allowed：空的，说明这类从没批准过；不空，说明批准过但不知道损失多大。
+    """
     action: str
-    ceiling: Optional[Record]                                   # 批准过的最重的一件；None 表示这类从没批准过
-    project_ceilings: Dict[str, Record] = field(default_factory=dict)   # 每个项目宽严不同时才有
-    kinds: List[str] = field(default_factory=list)              # 只看种类时才有：批准过的对象
-    taboos: List[Dict[str, str]] = field(default_factory=list)
+    ceiling: Optional[Record]                                   # 批准过的最重的一件
+    project_ceilings: Dict[str, Record] = field(default_factory=dict)   # 不空：每个项目各看各的上限
+    kinds: List[str] = field(default_factory=list)              # 不空：只限这些种类的东西
+    taboos: List[Dict[str, str]] = field(default_factory=list)  # 碰到任何一条都要先问
     allowed: List[Record] = field(default_factory=list)
     ask_first: List[Record] = field(default_factory=list)

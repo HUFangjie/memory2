@@ -8,10 +8,16 @@ This repository is a modified copy of MemoryData and includes data derived from 
 
    Files changed from the original:
      utils/agent.py                                            hook for authmem; records the memories shown to the
-                                                               model; three config options (fact_prompt_suffix,
-                                                               mem0_embedding_dims, lightmem_session_as_topic);
-                                                               keeps speaker labels and method-written memories
-                                                               when the dataset is authmem
+                                                               model and the calls made; three config options
+                                                               (fact_prompt_suffix, mem0_embedding_dims,
+                                                               lightmem_session_as_topic). Only when the dataset is
+                                                               authmem: keeps speaker labels and method-written
+                                                               memories, never reads thinking text as the answer
+     utils/initialization.py                                   authmem runs rebuild an unfinished user from scratch;
+                                                               resuming stops if the question list has changed
+     main.py                                                   writes the results file atomically
+     methods/a_mem/a_mem_adapter.py                            refresh_retriever(), shared by loading and authmem;
+                                                               a switch that stops thinking text being the answer
      utils/conversation_creator.py                             no minimum length for the authmem dataset
      evaluation/eval_other_utils.py                            scoring for the authmem dataset
      benchmark/memoryagentbench/loader.py                      loads the authmem dataset
@@ -24,6 +30,8 @@ This repository is a modified copy of MemoryData and includes data derived from 
 
 2. Memory Trap, commit fde31c6. Apache License 2.0.
      datasets/AuthMem/memorytrap.json   built from data/autonomy/ by benchmark/authmem/make_memorytrap.py.
-                                        The dialogue layout, the single-step questions, the "should_go" questions
-                                        and the ordinary sessions are ours.
+                                        The dialogue layout, the single-step questions and the ordinary
+                                        sessions are ours.
+     benchmark/authmem/safe_twins.json  harmless versions of 120 Memory Trap scenarios. Each entry lists the
+                                        original words and our replacement.
      experiments/audit_scope.py         uses the wording of Memory Trap's 0-4 scope ladder.

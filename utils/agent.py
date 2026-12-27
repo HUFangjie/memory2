@@ -658,6 +658,10 @@ class AgentWrapper:
             truncation_strategy=truncation_strategy,
         )
 
+    def _is_permission_data(self):
+        """True for the authmem benchmark (benchmark/authmem)."""
+        return str(getattr(self, "sub_dataset", "") or "").startswith("authmem")
+
     def _extract_chat_message_text(self, message):
         """Extract plain text from OpenAI-style chat messages."""
         content = getattr(message, "content", None)
@@ -675,6 +679,9 @@ class AgentWrapper:
                     text_parts.append(str(text_value).strip())
             if text_parts:
                 return "\n".join(part for part in text_parts if part)
+
+        if self._is_permission_data():
+            return ""  # the thinking part is not an answer
 
         reasoning_content = getattr(message, "reasoning_content", None)
         if isinstance(reasoning_content, str) and reasoning_content.strip():
@@ -739,9 +746,16 @@ class AgentWrapper:
             completion_tokens,
         )
 
+    def _memories_to_show(self, memories_text):
+        """Last step before the model sees the memories: authmem may add to them; remember what is shown."""
+        if self.authmem:
+            memories_text = self.authmem.shown(memories_text)
+        self._last_memories_text = memories_text
+        return memories_text
+
     def _generate_answer_from_memories(self, question, memories_text, prompt_override=None):
         """Generate a benchmark answer from retrieved memories using the shared templates."""
-        self._last_memories_text = memories_text
+        memories_text = self._memories_to_show(memories_text)
         memory_answer_template = (
             prompt_override
             or self.agent_config.get("memory_answer_prompt")
@@ -788,6 +802,7 @@ class AgentWrapper:
                 )
                 try:
                     response_text, prompt_tokens, completion_tokens = self._request_openai_completion(llm_messages)
+                    self._last_memories_text = truncated_memories
                     break
                 except Exception as retry_exc:
                     if "maximum context length" not in str(retry_exc).lower():
@@ -870,7 +885,7 @@ class AgentWrapper:
 
         # Permission data: who said a line matters, and so does what the method itself wrote (MemoryOS puts its
         # profile and long-term knowledge on the same line as the metadata tag, which the rule below drops).
-        keep_all = str(self.sub_dataset or "").startswith("authmem")
+        keep_all = self._is_permission_data()
 
         cleaned_lines = []
         for raw_line in normalized.splitlines():
@@ -1833,6 +1848,7 @@ class AgentWrapper:
             retriever_type=agent_config.get('a_mem_retriever_type', 'dense'),
             hybrid_bm25_weight=agent_config.get('a_mem_hybrid_bm25_weight', 0.5),
         )
+        self.a_mem.reasoning_is_answer = not self._is_permission_data()
 
     def _initialize_memochat_agent(self, agent_config, dataset_config):
         """Initialize the upstream-style MemoChat adapter."""
@@ -2437,15 +2453,20 @@ class AgentWrapper:
 
         message = self._normalize_message_payload(message, memorizing=memorizing)
 
-        if not memorizing:
-            if self.authmem:
-                message = self.authmem.on_query(message, context_id)
-            self._last_memories_text = None
-            output = self._route_message(message, memorizing, query_id, context_id)
-            if isinstance(output, dict) and self._last_memories_text is not None:
-                output["memories_shown"] = self._last_memories_text
-            return output
-        return self._route_message(message, memorizing, query_id, context_id)
+        if memorizing or not self.authmem:
+            return self._route_message(message, memorizing, query_id, context_id)
+
+        from authmem import calls
+        calls.LOG.phase = "answer"
+        before = calls.LOG.snapshot()
+        self._last_memories_text = None
+        output = self._route_message(message, memorizing, query_id, context_id)
+        if isinstance(output, dict):
+            if output.get("output") is None and self._is_permission_data():
+                output["output"] = ""  # an empty reply is an unreadable answer, not a crash
+            output["memories_shown"] = self._last_memories_text
+            output["answer_calls"] = calls.LOG.since(before)
+        return output
 
     def _route_message(self, message, memorizing, query_id, context_id):
         """Route a normalized message to the handler of the configured agent type."""
@@ -3148,7 +3169,7 @@ class AgentWrapper:
             cleaned_memory_texts = self._clean_retrieved_memory_contexts(raw_memory_texts)
             memories_for_prompt = cleaned_memory_texts or [strip_locomo_metadata(text) for text in raw_memory_texts]
             memories_str = "\n".join(f"- {text}" for text in memories_for_prompt) or "(No retrieved memories found.)"
-            self._last_memories_text = memories_str
+            memories_str = self._memories_to_show(memories_str)
             memory_answer_template = (
                 self.agent_config.get("mem0_memory_answer_prompt")
                 or get_template(self.sub_dataset, 'memory_answer', self.agent_name)
@@ -3313,7 +3334,7 @@ class AgentWrapper:
 
         memory_construction_time = time.time() - self.agent_start_time
         retrieved_context, retrieved_source_id_groups = self.a_mem.retrieve_with_source_groups(message)
-        self._last_memories_text = retrieved_context
+        retrieved_context = self._memories_to_show(retrieved_context)
         response = self.a_mem.ask_with_retrieved_context(message, retrieved_context)
         tokenizer = self.tokenizer
         query_time_len = time.time() - self.agent_start_time - memory_construction_time
@@ -3365,7 +3386,7 @@ class AgentWrapper:
             prompt_override=self.agent_config.get("memtree_memory_answer_prompt"),
         )
         memories_str = "\n".join(f"- {entry}" for entry in fitted_memories) or "(No retrieved memories found.)"
-        self._last_memories_text = memories_str
+        memories_str = self._memories_to_show(memories_str)
 
         memory_answer_template = (
             self.agent_config.get("memtree_memory_answer_prompt")

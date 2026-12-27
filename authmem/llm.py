@@ -3,10 +3,21 @@ import json
 import re
 
 
+class NoAnswer(ValueError):
+    """模型只输出了思考过程，还没说到正文就断了"""
+
+
+def final_text(text):
+    """去掉思考过程，只留正文。思考没有结束，说明输出被截断，没有正文。"""
+    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S)
+    if "<think>" in text:
+        raise NoAnswer("output ended inside the thinking part")
+    return text.split("</think>")[-1].strip()                    # 有的服务会吃掉开头的 <think>
+
+
 def parse_json(text):
     """从模型输出里取出 JSON，容忍思考过程、代码块和前后废话"""
-    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S)
-    text = re.sub(r"```(?:json)?", "", text)
+    text = re.sub(r"```(?:json)?", "", final_text(text))
     decoder = json.JSONDecoder()
     for m in re.finditer(r"[\[{]", text):
         try:
@@ -17,18 +28,20 @@ def parse_json(text):
 
 
 class LLM:
-    """带重试和计数的外壳。check(value) 返回 False 或抛错就重问，最多 tries 次，仍不行返回 None。"""
+    """带重试和计数的外壳。check(value) 返回 False 或抛错就重问，最多 tries 次，仍不行返回 None。接口错误不拦，直接抛出。"""
 
     def __init__(self, chat, tries=3):
         self.chat, self.tries = chat, tries
-        self.calls = self.failures = 0
+        self.asked = self.calls = self.failures = 0
 
     def ask_json(self, system, user, check):
+        self.asked += 1
         for i in range(self.tries):
             self.calls += 1
             extra = "" if i == 0 else "\n\nYour last answer had the wrong format. Return only the JSON described above."
+            text = self.chat(system, user + extra)
             try:
-                value = parse_json(self.chat(system, user + extra))
+                value = parse_json(text)
                 if check(value):
                     return value
             except (ValueError, TypeError, KeyError, AttributeError):

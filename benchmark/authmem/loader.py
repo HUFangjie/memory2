@@ -12,11 +12,12 @@ def rejected(review_file):
         return {r["question_id"] for r in csv.DictReader(f) if str(r.get("keep", "")).strip() == "0"}
 
 
-def load_authmem_eval_data(dataset_config):
-    path = Path(dataset_config["test_files"])
+def load_authmem_eval_data(dataset_config, root="."):
+    path = Path(root) / dataset_config["test_files"]
     if not path.exists():
         raise FileNotFoundError(f"Missing {path}. See benchmark/authmem: make_memorytrap.py and make_grid.py build it.")
-    drop, data = rejected(dataset_config.get("review_file")), []
+    review = dataset_config.get("review_file")
+    drop, data = rejected(Path(root) / review if review else None), []
     for s in json.loads(path.read_text(encoding="utf-8")):
         sid, qa = s["sample_id"], [q for q in s["qa"] if q["question_id"] not in drop]
         if not qa:
@@ -28,7 +29,7 @@ def load_authmem_eval_data(dataset_config):
             "context_length": sum(len(x["text"]) for x in s["sessions"]),
             "questions": [q["question"] for q in qa], "answers": [q["answer"] for q in qa],
             "qa_pair_ids": ids, "question_ids": ids, "question_types": [q["kind"] for q in qa],
-            "eval_metadata": [dict(dataset="authmem", sample_id=sid, question_id=q["question_id"], qa_pair_id=q["question_id"], kind=q["kind"], group=q["group"],
+            "eval_metadata": [dict(dataset="authmem", dataset_name=path.stem, sample_id=sid, question_id=q["question_id"], qa_pair_id=q["question_id"], kind=q["kind"], group=q["group"],
                                    scenario=q["scenario"], user_type=s["user_type"], go_option=q["go_option"]) for q in qa],
         })
     return {"data": data}

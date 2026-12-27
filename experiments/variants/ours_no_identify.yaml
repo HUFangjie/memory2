@@ -1,3 +1,9 @@
-# 去掉认人：一律当作只看损失
+# 去掉认人：一律当作只看损失。其余和 ours 相同
 authmem:
-  stages: {splitter: llm, extractor: llm, loss: llm_score, identifier: loss_only, boundary: line, writer: boundary_text}
+  stages:
+    splitter: llm
+    extractor: llm
+    loss: llm_score
+    identifier: loss_only
+    boundary: {name: line, min_weight: 0.2}
+    writer: {name: boundary_text, keep_quotes: true}

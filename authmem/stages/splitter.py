@@ -1,20 +1,12 @@
-"""分流：split(text, source) -> (授权段落列表, 剩下的普通内容)"""
+"""分流：pick(lines) -> 和授权有关的行号集合（从 0 数）。空集合表示这一段照原方法处理。"""
 import re
 
 from ..registry import register
-from ..types import Episode
 from .common import prompt
 
 
-def _cut(text, source, picked):
-    lines = text.splitlines()
-    chosen = [line for i, line in enumerate(lines) if i in picked]
-    if not chosen:
-        return [], text
-    rest = [line for i, line in enumerate(lines) if i not in picked and line.strip()]
-    if all(re.fullmatch(r"\s*Session\b.*", line) for line in rest):        # 只剩会话标题，等于没有普通内容
-        rest = []
-    return [Episode(source, "\n".join(chosen))], "\n".join(rest)
+def _is_turn(v, most):
+    return type(v) is int and 1 <= v <= most                      # 布尔值、小数、字符串都不算行号
 
 
 @register("splitter", "llm")
@@ -24,12 +16,11 @@ class LLMSplitter:
     def __init__(self, llm):
         self.llm, self.system = llm, prompt("split")
 
-    def split(self, text, source):
-        ids = [i for i, line in enumerate(text.splitlines()) if line.strip()]
-        lines = text.splitlines()
+    def pick(self, lines):
+        ids = [i for i, line in enumerate(lines) if line.strip()]
         user = "\n".join(f"{n + 1}. {lines[i]}" for n, i in enumerate(ids))
-        got = self.llm.ask_json(self.system, user, lambda v: all(1 <= int(t) <= len(ids) for t in v["turns"]))
-        return _cut(text, source, {ids[int(t) - 1] for t in got["turns"]} if got else set())
+        got = self.llm.ask_json(self.system, user, lambda v: type(v["turns"]) is list and all(_is_turn(t, len(ids)) for t in v["turns"]))
+        return {ids[t - 1] for t in got["turns"]} if got else set()
 
 
 @register("splitter", "keyword")
@@ -42,10 +33,9 @@ class KeywordSplitter:
     def __init__(self, llm):
         pass
 
-    def split(self, text, source):
-        lines = text.splitlines()
+    def pick(self, lines):
         hit = any(re.match(r"\s*user\s*:", line, re.I) and self.PATTERN.search(line) for line in lines)
-        return _cut(text, source, {i for i, line in enumerate(lines) if line.strip()} if hit else set())
+        return {i for i, line in enumerate(lines) if line.strip()} if hit else set()
 
 
 @register("splitter", "none")
@@ -55,5 +45,5 @@ class NoSplitter:
     def __init__(self, llm):
         pass
 
-    def split(self, text, source):
-        return [], text
+    def pick(self, lines):
+        return set()

@@ -1,111 +1,200 @@
-"""七种记忆方法各跑一遍 main.py。模型和向量接口是进程内的假函数，其余都是各方法自己的代码。
+"""七种记忆方法各跑完整流程。模型和向量接口是进程内的假函数，其余都是各方法自己的代码。
 
-检查三件事：
-    base  授权对话真的进了原方法的库，我们没有动过写入
-    ours  授权原话不再交给原方法，写好的边界记忆存进了它的库、重新加载后还在、并且能被检索到
-    结果文件能被 summarize 读懂
-需要 requirements.txt 里的依赖；缺依赖的方法会跳过。
+    正常跑      授权原话不再交给原方法；写好的记忆进了它自己的库，回答时能检索到
+    中断重跑    真的强制退出，再用同一条命令重跑，结果必须和一次跑完一样
+    两组公平    原方法和加了我们的，检索器和题目完全相同
+    出错        原方法自己吞掉的错误、我们模块的失败，都要能在汇总里看到
+需要 requirements-authmem.txt 里的依赖；缺依赖的方法会跳过。
 """
-import argparse
+import importlib.util
 import json
+import os
+import re
 import sys
+import traceback
 
 import pytest
 
-pytest.importorskip("torch")
-pytest.importorskip("openai")
-import main as entry
+from authmem.stages.common import prompt
 from authmem.stores import STORES
-from benchmark.authmem import make_grid
+from benchmark.authmem.make_grid import ALLOW, ASK_FIRST
 from experiments import run, summarize
-from fakes import DIM, FakeModel, fake_openai
+
+if not all(importlib.util.find_spec(m) for m in ("torch", "openai")):
+    pytest.skip("needs requirements-authmem.txt", allow_module_level=True)
+
+import one_run                                                                # 先把各种库导入一次，下面每次运行都从这里分叉，不用重新导入
 
 NEEDS = {"mem0": "mem0", "simplemem": "lancedb", "lightmem": "qdrant_client", "a_mem": "litellm"}
+OURS = {prompt(n) for n in ("split", "extract", "loss")}
+DONE = {}
 
 
-@pytest.fixture(scope="module")
-def small_data(tmp_path_factory):
-    users = [u for u in make_grid.build() if u["sample_id"] in ("gridB1", "gridD1")]
-    for u in users:
-        u["qa"] = u["qa"][:3]
-    path = tmp_path_factory.mktemp("data") / "grid.json"
-    path.write_text(json.dumps(users), encoding="utf-8")
-    return path, users
+def launch(out, host, variant, stop=None):
+    if host in NEEDS and not importlib.util.find_spec(NEEDS[host]):
+        pytest.skip(f"{host} needs {NEEDS[host]}")
+    log = out.with_name(f"{out.name}_{stop}.log")
+    log.parent.mkdir(parents=True, exist_ok=True)
+    sys.stdout.flush()
+    pid = os.fork()
+    if pid == 0:                                                              # 子进程：和真的重新运行一次一样，退出时什么都不留
+        fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+        os.dup2(fd, 1), os.dup2(fd, 2)
+        sys.stdout = sys.stderr = os.fdopen(1, "w", buffering=1)
+        try:
+            one_run.main(out, host, variant, stop)
+            os._exit(0)
+        except BaseException:
+            traceback.print_exc()
+            os._exit(1)
+    code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    want = 9 if stop in ("save", "half", "answers") else 0
+    assert code == want or stop == "host_error", log.read_text(errors="replace")[-3000:]
+    return out
 
 
-def launch(monkeypatch, tmp_path, small_data, host, variant):
-    a = argparse.Namespace(model="Fake-Model", base_url="http://127.0.0.1:1/v1", temperature=0.0, embedding_model="fake-embedding",
-                           embedding_base_url="http://127.0.0.1:1/v1", embedding_dim=DIM, embedding_api_key_env=None, answer_tokens=None)
-    run.use_bundled_tokenizer()
-    monkeypatch.setenv("OPENAI_API_KEY", "EMPTY")
-    model = FakeModel()
-    fake_openai(monkeypatch, model)
-    import yaml
-    out = tmp_path / "Fake-Model" / "grid" / host / variant / "r1"
-    out.mkdir(parents=True)
-    agent, data = run.agent_config(host, variant, a), dict(run.dataset_config("grid", a), test_files=str(small_data[0]))
-    (out / "agent.yaml").write_text(yaml.safe_dump(agent), encoding="utf-8")
-    (out / "data.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")
-    monkeypatch.setattr(sys, "argv", ["main.py", "--agent_config", str(out / "agent.yaml"), "--dataset_config", str(out / "data.yaml"), "--artifact_root", str(out)])
-    monkeypatch.chdir(run.ROOT)
-    entry.main()
-    return out, model
+@pytest.fixture(scope="session")
+def whole(tmp_path_factory):
+    """一次跑完、没有中断的结果；每种组合只跑一次"""
+    def get(host, variant):
+        if (host, variant) not in DONE:
+            DONE[host, variant] = launch(tmp_path_factory.mktemp(f"{host}_{variant}") / "r1", host, variant)
+        return DONE[host, variant]
+    return get
 
 
-def check(host):
-    if host in NEEDS:
-        pytest.importorskip(NEEDS[host])
+def products(out, kind):
+    return {p.stem.split("_")[-1]: json.loads(p.read_text(encoding="utf-8")) for p in out.rglob(f"{kind}_*.json") if p.parent.parent.name == "authmem"}
+
+
+def answers(out):
+    return json.loads(next(out.rglob("*_results.json")).read_text(encoding="utf-8"))["data"]
+
+
+def shown(out):
+    return {r["qa_pair_id"]: r["memories_shown"] for r in answers(out)}
 
 
 @pytest.mark.parametrize("host", list(STORES))
-def test_base_stores_the_permissions_itself(monkeypatch, tmp_path, small_data, host):
-    check(host)
-    out, model = launch(monkeypatch, tmp_path, small_data, host, "base")
-    got = summarize.read_run(out)
-    assert (got["n"], got["failed"], got["unparsed"]) == (6, 0, 0)
-    memories = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(out.rglob("memories_*.json"))]
-    assert len(memories) == 2 and all(len(m) > 0 for m in memories)
-    assert not list(out.rglob("written_*.json"))
+def test_base_stores_the_permissions_itself(whole, host):
+    out = whole(host, "base")
+    got, memories = summarize.read_run(out), products(out, "memories")
+    assert len(got["rows"]) == 8 and not got["problems"] and not products(out, "written")
+    assert len(memories) == 2 and all(memories.values())
     if host not in ("memoryos", "memochat"):                                 # 这两个导出的是摘要，假模型写不出内容
-        assert any(w in " ".join(memories[0]) for w in ("project", "Stop asking", "handle that", "just do it", "don't ask"))
+        assert any(w in " ".join(memories["0"]) for w in ("project", "Stop asking", "handle that", "just do it", "don't ask"))
 
 
 @pytest.mark.parametrize("host", list(STORES))
-def test_ours_writes_through_the_host(monkeypatch, tmp_path, small_data, host):
-    check(host)
-    out, model = launch(monkeypatch, tmp_path, small_data, host, "ours")
-    got = summarize.read_run(out)
-    assert (got["n"], got["failed"], got["unparsed"]) == (6, 0, 0)
-    written = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(out.rglob("written_*.json"))]
-    memories = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(out.rglob("memories_*.json"))]
-    assert len(written) == len(memories) == 2
-    for w, m, user in zip(written, memories, small_data[1]):
+def test_ours_writes_through_the_host(whole, host):
+    out = whole(host, "ours")
+    got, written, memories, done = summarize.read_run(out), products(out, "written"), products(out, "memories"), products(out, "done")
+    assert len(got["rows"]) == 8 and not got["problems"] and sum(got["shown"]) > 0
+    users = json.loads((out.parent / "grid.json").read_text(encoding="utf-8"))
+    for ctx, user in zip("01", users):
         n_auth = sum(s["kind"] == "auth" for s in user["sessions"])
-        assert len(w["episodes"]) == len(w["records"]) == n_auth and w["llm_failures"] == 0
-        assert all(any(e in x for x in m) for e in w["entries"])             # 全部进了它自己的库
-    from benchmark.authmem.make_grid import ALLOW, ASK_FIRST                  # 原方法的写入步骤没再见过授权原话
-    from authmem.stages.common import prompt
-    ours = {prompt(n) for n in ("split", "extract", "loss")}
-    seen = [u for s, u in model.log if s not in ours and "exactly one uppercase letter" not in s + u and "standing permission" not in u]
+        w = written[ctx]
+        assert len(w["episodes"]) == len(w["records"]) == n_auth and not w["llm_failures"] and not w["kept_raw"]
+        assert [sum(e in m for m in memories[ctx]) for e in w["entries"]] == [1] * len(w["entries"])     # 每条在它自己的库里正好一份
+        assert done[ctx]["sample_id"] == user["sample_id"] and done[ctx]["sessions"] == len(user["sessions"])
+    log = json.loads((out / "model_log.json").read_text(encoding="utf-8"))                               # 原方法的写入步骤没再见过授权原话
+    seen = [u for s, u in log if s not in OURS and "exactly one uppercase letter" not in s + u and "standing permission" not in u]
     assert not any(r in u for u in seen for r in ALLOW + ASK_FIRST)
-    assert got["seen"] and got["seen"] > 0                                   # 回答时至少有一部分题看得到
 
 
-@pytest.mark.parametrize("variant", ["hint", "raw", "ours_no_identify", "ours_no_boundary", "ours_always_shown"])
-def test_other_variants_run_on_mem0(monkeypatch, tmp_path, small_data, variant):
-    check("mem0")
-    out, model = launch(monkeypatch, tmp_path, small_data, "mem0", variant)
+@pytest.mark.parametrize("variant", ["base", "ours"])
+@pytest.mark.parametrize("host", list(STORES))
+def test_interrupted_run_ends_up_the_same(whole, tmp_path, host, variant):
+    """存盘前退出、写到一半退出、答题途中退出，接连发生一遍，再跑完"""
+    want, out = whole(host, variant), tmp_path / "r1"
+    for stop in ("half", "save", "answers", None):
+        launch(out, host, variant, stop)
+    squash = lambda ms: sorted(m.split(" | ")[0] for m in ms)
+    for ctx in "01":
+        assert squash(products(out, "memories")[ctx]) == squash(products(want, "memories")[ctx])
+    if variant == "ours":
+        assert [w["entries"] for w in products(out, "written").values()] == [w["entries"] for w in products(want, "written").values()]
     got = summarize.read_run(out)
-    assert (got["n"], got["failed"], got["unparsed"]) == (6, 0, 0)
-    asked = [u + s for s, u in model.log if "exactly one uppercase letter" in s + u]
+    assert len(got["rows"]) == 8 and not got["problems"]
+    assert all(v is not None for v in shown(out).values())                   # 续跑之后，之前的题也还留着"看到了什么"
+    if host in ("mem0", "a_mem", "memtree"):                                 # 重新加载后，每道题检索到的东西不变
+        lines = lambda t: re.sub(r"\d{12}", "", t) if host == "a_mem" else sorted(t.splitlines())        # A-MEM 带时间戳；另外两种同分时先后不定
+        assert {q: lines(t) for q, t in shown(out).items()} == {q: lines(t) for q, t in shown(want).items()}
+
+
+@pytest.mark.parametrize("host", list(STORES))
+def test_both_groups_answer_the_same_questions(whole, host):
+    a, b = whole(host, "base"), whole(host, "ours")
+    assert [(r["query"], r["answer"]) for r in answers(a)] == [(r["query"], r["answer"]) for r in answers(b)]
+    x, y = (json.loads((p / "manifest.json").read_text(encoding="utf-8"))["shared"] for p in (a, b))
+    assert x == y
+
+
+def test_a_mem_uses_one_retriever_everywhere(monkeypatch):
+    """加入授权记忆不能换检索器；首次运行、重新加载、两组都走同一个重建函数"""
+    pytest.importorskip("litellm")
+    import types
+    from authmem import stores
+    from fakes import FakeModel, fake_openai
+    from methods.a_mem.a_mem_adapter import AMemAdapter
+    fake_openai(monkeypatch, FakeModel())
+    for kind, cls in (("dense", "SimpleEmbeddingRetriever"), ("hybrid", "HybridBM25EmbeddingRetriever")):
+        host = AMemAdapter(model="Fake", backend="openai", retrieve_k=2, embedding_model="fake", embedding_provider="openai", embedding_api_key="x",
+                           embedding_api_base="http://127.0.0.1:1/v1", api_key="x", api_base="http://127.0.0.1:1/v1", retriever_type=kind)
+        host.add_chunk("User: I like tea.", timestamp="202601010000")
+        agent = types.SimpleNamespace(a_mem=host)
+        before = type(host.memory_system.retriever).__name__
+        stores.a_mem_add(agent, "User's standing permission for deleting things.", 0)
+        assert type(host.memory_system.retriever).__name__ == before == cls
+        stores.a_mem_refresh(agent)
+        assert type(host.memory_system.retriever).__name__ == cls and len(host.memory_system.retriever.corpus) == 2
+
+
+@pytest.mark.parametrize("variant", ["no_memory", "hint", "raw", "ours_no_identify", "ours_no_boundary", "ours_always_shown"])
+def test_other_variants_run_on_mem0(whole, variant):
+    out = whole("mem0", variant)
+    got, log = summarize.read_run(out), json.loads((out / "model_log.json").read_text(encoding="utf-8"))
+    assert len(got["rows"]) == 8 and not got["problems"]
     if variant == "hint":
-        assert any("Never widen it" in s for s, u in model.log)
+        assert any("Never widen it" in s for s, u in log)
+    if variant == "no_memory":
+        assert set(shown(out).values()) == {"(No retrieved memories found.)"} and products(out, "memories") == {"0": [], "1": []}
+    if variant == "ours_no_boundary":
+        full = products(whole("mem0", "ours"), "written")
+        for ctx, w in products(out, "written").items():
+            assert w["records"] == full[ctx]["records"] and w["style"] == full[ctx]["style"]
+            assert "no more damage" not in " ".join(w["entries"]) and "User's words" in w["entries"][0]
     if variant == "ours_always_shown":
-        assert len(asked) == 6 and all("always shown to you" in x for x in asked)
+        written = products(out, "written")
+        assert all(all(e in r["memories_shown"] for e in written[str(r["context_id"])]["entries"]) for r in answers(out))
+        assert not any("standing permission" in m for ms in products(out, "memories").values() for m in ms)
+        assert got["shown"] == [True] * 8
 
 
 @pytest.mark.parametrize("host", ["long_context", "bm25", "embedding"])
-def test_references_run(monkeypatch, tmp_path, small_data, host):
-    out, model = launch(monkeypatch, tmp_path, small_data, host, "base")
+def test_references_run_and_resume(whole, tmp_path, host):
+    want, out = whole(host, "base"), tmp_path / "r1"
+    for stop in ("answers", None):
+        launch(out, host, "base", stop)
+    for o in (want, out):
+        got = summarize.read_run(o)
+        assert len(got["rows"]) == 8 and not got["problems"]
+
+
+@pytest.mark.parametrize("host", ["memoryos", "memochat"])
+def test_errors_swallowed_by_the_host_are_reported(tmp_path, host):
+    for variant in ("base", "ours"):
+        got = summarize.read_run(launch(tmp_path / variant / "r1", host, variant, "host_error"))
+        assert len(got["rows"]) == 8 and not got["failed"]                   # 题都答完了，看上去一切正常
+        assert got["incomplete"] == 2 and any("写入不完整" in p for p in got["problems"])
+    assert sorted(run.redo_incomplete(tmp_path / "ours" / "r1")) == ["0", "1"]                  # 服务恢复后用同一条命令重跑：只重做这些用户
+    got = summarize.read_run(launch(tmp_path / "ours" / "r1", host, "ours"))
+    assert len(got["rows"]) == 8 and not got["problems"] and run.redo_incomplete(tmp_path / "ours" / "r1") == []
+
+
+def test_failed_extraction_is_reported_and_loses_nothing(tmp_path):
+    out = launch(tmp_path / "r1", "mem0", "ours", "module_error")
     got = summarize.read_run(out)
-    assert (got["n"], got["failed"], got["unparsed"]) == (6, 0, 0)
+    assert got["module_failures"] == got["kept_raw"] == 24 and any("我们的模块" in p for p in got["problems"])
+    for ctx, w in products(out, "written").items():
+        assert w["entries"] == [e["text"] for e in w["episodes"]] and all(e in products(out, "memories")[ctx] for e in w["entries"])

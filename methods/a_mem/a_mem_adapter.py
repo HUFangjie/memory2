@@ -117,6 +117,8 @@ class HybridBM25EmbeddingRetriever:
 class AMemAdapter:
     """Thin wrapper around A-MEM for the benchmark harness."""
 
+    reasoning_is_answer = True
+
     def __init__(
         self,
         *,
@@ -330,6 +332,8 @@ class AMemAdapter:
             if text_parts:
                 return "\n".join(text_parts)
 
+        if not self.reasoning_is_answer:
+            return ""
         reasoning_content = getattr(message, "reasoning_content", None)
         if isinstance(reasoning_content, str) and reasoning_content.strip():
             return reasoning_content
@@ -396,6 +400,10 @@ class AMemAdapter:
             restored[note.id] = note
 
         self.memory_system.memories = restored
+        self.refresh_retriever()
+
+    def refresh_retriever(self) -> None:
+        """Rebuild the index from the stored notes with the configured retriever type."""
         if self.retriever_type == "hybrid":
             self._rebuild_hybrid_retriever()
         else:

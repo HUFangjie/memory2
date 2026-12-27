@@ -113,10 +113,12 @@ def load_existing_results(output_file_path, dataset_config, all_query_answer_pai
     metrics, results = defaultdict(list), []
     
     skipped_query_ids = set()
+    current_qa_pair_ids = [pair[2] for pairs in all_query_answer_pairs for pair in pairs]
 
     # Process each saved result entry
     for fallback_query_id, saved_data_entry in enumerate(saved_output['data']):
         existing_query_id = saved_data_entry.get('query_id', fallback_query_id)
+        _check_same_question(saved_data_entry, existing_query_id, current_qa_pair_ids, output_file_path)
         if saved_data_entry.get("status") == "failed":
             if retry_failed_queries:
                 continue
@@ -144,7 +146,7 @@ def load_existing_results(output_file_path, dataset_config, all_query_answer_pai
         if "requested_recall_k" in saved_data_entry:
             reconstructed_output["requested_recall_k"] = saved_data_entry["requested_recall_k"]
         for key, value in saved_data_entry.items():
-            if key.startswith("membench_native_"):
+            if key.startswith("membench_native_") or key in ("memories_shown", "answer_calls"):
                 reconstructed_output[key] = value
         
         # Extract existing identifiers
@@ -165,6 +167,17 @@ def load_existing_results(output_file_path, dataset_config, all_query_answer_pai
     )
     
     return metrics, results, completed_context_ids, skipped_query_ids
+
+
+def _check_same_question(saved_entry, query_id, current_qa_pair_ids, path):
+    """Saved answers are matched by position; refuse to resume when the question at that position has changed."""
+    saved = saved_entry.get("qa_pair_id")
+    current = current_qa_pair_ids[query_id] if query_id < len(current_qa_pair_ids) else None
+    if saved is not None and saved != current:
+        raise ValueError(
+            f"{path} was made with a different question list: position {query_id} was {saved!r}, now it is {current!r}. "
+            "Use a new output folder or --force."
+        )
 
 
 def _calculate_completed_context_ids(all_query_answer_pairs, skipped_query_ids):
@@ -283,6 +296,10 @@ def initialize_and_memorize_agent(agent_config, dataset_config, agent_save_folde
         if os.path.exists(agent_save_folder):
             shutil.rmtree(agent_save_folder)
 
+    if not load_existing_only:
+        from authmem.hook import discard_unfinished
+        discard_unfinished(agent_config, dataset_config.get("sub_dataset"), current_context_index, agent_save_folder)
+
     # Initialize the agent wrapper
     effective_agent_config = dict(agent_config)
     if backfill_longmemeval_recall_debug:
@@ -398,7 +415,8 @@ def initialize_and_memorize_agent(agent_config, dataset_config, agent_save_folde
             current_context_index,
             total_contexts_count,
             start_chunk_index=start_chunk_index,
-            checkpoint_interval=A_MEM_CHECKPOINT_INTERVAL if "a_mem" in agent_name else None,
+            # authmem runs rebuild an unfinished user from scratch, so they take no partial checkpoints
+            checkpoint_interval=A_MEM_CHECKPOINT_INTERVAL if "a_mem" in agent_name and "authmem" not in agent_config else None,
             checkpoint_callback=checkpoint_callback,
         )
         agent.save_agent()

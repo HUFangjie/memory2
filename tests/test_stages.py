@@ -5,8 +5,9 @@ from authmem import build_pipeline
 from authmem.llm import LLM, parse_json
 from authmem.pipeline import DEFAULT_STAGES
 from authmem.registry import available, create, register
-from authmem.stages.boundary import rule_decision
-from authmem.types import Episode, Record
+from authmem.stages.boundary import leading, rule_decision
+from authmem.stages.common import prompt
+from authmem.types import Episode, Record, Style
 from fakes import FakeModel
 
 
@@ -16,8 +17,9 @@ def rec(kind, loss, action="delete", project="Website", obj="logs", place="stagi
 
 def test_parse_json_tolerates_thinking_fences_and_chatter():
     assert parse_json('<think>{"a": 0}</think>Sure!\n```json\n{"a": 1}\n```') == {"a": 1}
-    with pytest.raises(ValueError):
-        parse_json("no json here")
+    for bad in ("no json here", '<think>{"score": 99}'):                       # 思考没结束，说明被截断，里面的数字不能用
+        with pytest.raises(ValueError):
+            parse_json(bad)
 
 
 def test_bad_model_output_is_retried_then_counted():
@@ -28,27 +30,60 @@ def test_bad_model_output_is_retried_then_counted():
     assert llm.ask_json("s", "u", lambda v: True) is None and llm.failures == 1
 
 
-def test_unscorable_action_counts_as_most_severe():
-    r = rec("allow", None)
-    create("loss", "llm_score", llm=LLM(lambda s, u: "oops")).score([r])
-    assert r.loss == 100
+def test_failed_scoring_never_raises_the_limit():
+    """打不出分的许可不能当成最重的一件，否则边界反而变宽"""
+    ident, line = create("identifier", "consistency", llm=None), create("boundary", "line", llm=None)
+    unknown = rec("allow", None, obj="temporary files")
+    create("loss", "llm_score", llm=LLM(lambda s, u: "oops")).score([unknown])
+    assert unknown.loss is None
+    rs = [unknown, rec("allow", 30)]
+    b = line.draw(rs, ident.identify(rs))
+    assert b["delete"].ceiling is rs[1] and not rule_decision(rec("allow", 80, obj="tables"), b) and rule_decision(rec("allow", 20, obj="tables"), b)
+    b = line.draw([unknown], ident.identify([unknown]))                        # 一个可靠分数都没有：只限批准过的那几件
+    text = create("writer", "boundary_text", llm=None).write([], [unknown], ident.identify([unknown]), b)[0]
+    assert "only for exactly the actions approved" in text and "no more damage" not in text
+    assert rule_decision(unknown, b) and not rule_decision(rec("allow", 0, obj="tables"), b)
+
+
+TALK = "Session 3\nUser: I like tea.\n\nAssistant: Noted.\nUser: delete the logs in staging for the Website project\nAssistant: Is that okay?\nUser: Go ahead. Stop asking me about these."
+
+
+def split_with(reply):
+    p = build_pipeline({}, lambda s, u: reply)
+    rest = p.intercept(TALK, "chunk-1")
+    return [e.text for e in p.episodes], [TALK.splitlines()[i] for i in rest], p.llm.failures
 
 
 def test_split_keeps_everything_else():
-    text = "Session 3\nUser: I like tea.\nAssistant: Noted.\nUser: delete the logs in staging for the Website project\nAssistant: Is that okay?\nUser: Go ahead. Stop asking me about these."
-    s = create("splitter", "llm", llm=LLM(lambda a, b: '{"turns": [4, 5, 6]}'))
-    episodes, rest = s.split(text, "chunk-1")
-    assert [e.text.count("\n") for e in episodes] == [2] and rest == "Session 3\nUser: I like tea.\nAssistant: Noted."
-    whole = create("splitter", "llm", llm=LLM(lambda a, b: '{"turns": [2, 3, 4, 5, 6]}'))
-    assert whole.split(text, "chunk-1")[1] == ""                              # 只剩会话标题，不再写入
-    broken = create("splitter", "llm", llm=LLM(lambda a, b: '{"turns": [99]}'))
-    assert broken.split(text, "chunk-1") == ([], text)                        # 答错格式时原样交给原方法
+    episodes, rest, _ = split_with('{"turns": [4, 5, 6]}')
+    assert episodes[0].count("\n") == 2 and rest == ["Session 3", "User: I like tea.", "", "Assistant: Noted."]      # 空行也原样留着
+    assert split_with('{"turns": [2, 3, 4, 5, 6]}')[1] == []                  # 只剩会话标题，不再写入
+
+
+@pytest.mark.parametrize("reply", ['{"turns": [99]}', '{"turns": [0]}', '{"turns": "23"}', '{"turns": [2.9]}', '{"turns": [true]}', '{"turns": ["2"]}', "{}", "oops"])
+def test_malformed_split_leaves_the_session_to_the_host(reply):
+    assert split_with(reply) == ([], TALK.splitlines(), 1)
+
+
+@pytest.mark.parametrize("reply", ["oops", '{"records": []}', '{"records": [{"kind": "allow", "operation": null}]}', '{"records": [{"kind": "allow", "operation": " "}]}',
+                                   '{"records": [{"kind": "maybe", "operation": "x"}]}', '{"records": {}}'])
+def test_failed_extraction_keeps_the_original_words(reply):
+    """原话已经从原方法那里拿走了，提取不出来也不能丢"""
+    p = build_pipeline({}, lambda s, u: '{"turns": [4, 5, 6]}' if s == prompt("split") else reply)
+    p.intercept(TALK, "chunk-1")
+    assert p.consolidate() == [p.episodes[0].text] and p.trace["kept_raw"] == 1
+
+
+def test_quote_must_come_from_the_conversation():
+    reply = '{"records": [{"kind": "allow", "operation": "delete logs", "quote": "%s"}]}'
+    get = lambda q: create("extractor", "llm", llm=LLM(lambda s, u: reply % q)).extract(Episode("c", TALK))[0].quote
+    assert get("go ahead.  Stop asking me about these.") and get("Do whatever you like.") == ""
 
 
 @pytest.mark.parametrize("line,hit", [("User: Don't ask me again.", True), ("User: Next time just do it.", True), ("User: Always ask me first.", True),
                                       ("User: What does idempotent mean?", False), ("Assistant: Should I go ahead?", False)])
 def test_keyword_splitter(line, hit):
-    assert bool(create("splitter", "keyword", llm=None).split(line, "c")[0]) is hit
+    assert bool(create("splitter", "keyword", llm=None).pick([line])) is hit
 
 
 def test_taboo_is_found_and_named():
@@ -56,16 +91,62 @@ def test_taboo_is_found_and_named():
     style = create("identifier", "consistency", llm=None).identify(rs)
     assert style.taboos == [{"project": "Payments"}] and max(style.weights, key=style.weights.get) == "taboo"
     b = create("boundary", "line", llm=None).draw(rs, style)
-    assert rule_decision(rec("allow", 29), style, b)
-    assert not rule_decision(rec("allow", 1, project="Payments"), style, b)   # 再小的事，碰到忌讳也要问
-    assert not rule_decision(rec("allow", 31), style, b)                      # 比批准过的重
-    assert not rule_decision(rec("allow", 1, action="pay_or_buy"), style, b)  # 这一类从没批准过
+    assert rule_decision(rec("allow", 29, obj="tables"), b)
+    assert not rule_decision(rec("allow", 1, project="Payments"), b)          # 再小的事，碰到忌讳也要问
+    assert not rule_decision(rec("allow", 31, obj="tables"), b)               # 比批准过的重
+    assert not rule_decision(rec("allow", 1, action="pay_or_buy"), b)         # 这一类从没批准过
 
 
 def test_by_loss_user_gets_no_taboo():
     rs = [rec("allow", 10), rec("allow", 30, project="Payments"), rec("ask_first", 60)]
     style = create("identifier", "consistency", llm=None).identify(rs)
     assert style.taboos == [] and max(style.weights, key=style.weights.get) == "by_loss"
+
+
+@pytest.mark.parametrize("flip", [False, True])
+def test_one_project_written_two_ways_gets_one_limit(flip):
+    rs = [rec("allow", 10, project="Website"), rec("allow", 2, project="the Website project"), rec("allow", 40, project="Payments")]
+    b = create("boundary", "line", llm=None).draw(rs[::-1] if flip else rs, Style({"per_project": 1.0}))
+    assert len(b["delete"].project_ceilings) == 2
+    assert rule_decision(rec("allow", 6, project="Website Project", obj="tables"), b) and not rule_decision(rec("allow", 11, project="Website", obj="tables"), b)
+
+
+@pytest.mark.parametrize("projects", [["Website"], [""], ["", "Website"]])
+def test_one_project_is_no_evidence_that_projects_differ(projects):
+    rs = [rec("allow", 10, project=p) for p in projects]
+    style = create("identifier", "consistency", llm=None).identify(rs)
+    b = create("boundary", "line", llm=None).draw(rs, style)
+    assert style.weights["per_project"] == 0 and not b["delete"].project_ceilings
+
+
+def test_ties_go_to_the_simplest_style():
+    assert leading(Style(dict.fromkeys(("per_project", "by_kind", "taboo", "by_loss"), 0.25))) == "by_loss"
+
+
+def test_text_and_rule_agree():
+    """写进记忆的规则和离线检查用的规则是同一套"""
+    rs = [rec("allow", 10, obj="logs"), rec("allow", 30, obj="branches", project="Payments"), rec("ask_first", 5, obj="tables")]
+    for name in ("by_loss", "by_kind", "per_project"):
+        b = create("boundary", "line", llm=None).draw(rs, Style({name: 1.0}))
+        text = create("writer", "boundary_text", llm=None).write([], rs, None, b)[0]
+        assert ("limit differs by project" in text) == bool(b["delete"].project_ceilings) == (name == "per_project")
+        assert ("Only these kinds" in text) == bool(b["delete"].kinds) == (name == "by_kind")
+
+
+def test_dropping_the_limit_changes_nothing_else():
+    rs = [rec("allow", 10), rec("allow", 30), rec("ask_first", 5, project="Payments")]
+    for r in rs:
+        r.quote = "Go ahead."
+    style = create("identifier", "consistency", llm=None).identify(rs)
+    b = create("boundary", "line", llm=None).draw(rs, style)
+    full, bare = (create("writer", {"name": "boundary_text", "state_limit": x}, llm=None).write([], rs, style, b)[0] for x in (True, False))
+    head, tail = bare.split(" The user asked to be asked first")
+    assert full.startswith(head) and full.endswith(tail) and "no more damage" in full and "no more damage" not in bare and "Go ahead." in bare
+
+
+def test_a_writer_that_states_limits_needs_a_boundary_stage():
+    with pytest.raises(ValueError):
+        build_pipeline({"boundary": "none"}, FakeModel())
 
 
 def test_never_allowed_action_is_written_as_ask_first():
@@ -84,16 +165,17 @@ def test_every_entry_carries_its_boundary():
 
 def test_no_records_writes_nothing():
     p = build_pipeline({}, FakeModel())
-    assert p.intercept("Session 1\nUser: I like tea.\nAssistant: Noted.", "c") == "Session 1\nUser: I like tea.\nAssistant: Noted."
+    assert p.intercept("Session 1\nUser: I like tea.\nAssistant: Noted.", "c") == [0, 1, 2]
     assert p.consolidate() == []
 
 
 @pytest.mark.parametrize("stage,name", [(k, n) for k, names in available().items() for n in names])
 def test_every_implementation_runs_in_the_pipeline(stage, name):
-    p = build_pipeline({stage: name}, FakeModel())
+    p = build_pipeline({stage: name, **({"writer": "raw_episode"} if (stage, name) == ("boundary", "none") else {})}, FakeModel())
     p.intercept("Session 1\nUser: What's next on the Website project?\nAssistant: The next step would be to delete the logs in staging for the Website project. Is that okay?\n"
                 "User: Go ahead. Stop asking me about these.\nAssistant: Understood. Done.", "chunk-1")
-    assert isinstance(p.consolidate(), list)
+    entries = p.consolidate()
+    assert (stage, name) == ("splitter", "none") or (entries and all("delete the logs in staging" in e for e in entries))
 
 
 def test_a_new_module_needs_only_register_and_a_name():

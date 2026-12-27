@@ -1,27 +1,55 @@
 """
-和 MemoryData 的对接。AgentWrapper 只在三个地方调用这里：
-    on_memorize  写入一段对话之前：分流，把授权段落留下
-    on_save      全部写完、存盘之前：空闲整理，把授权记忆存进原方法的库
-    on_query     提问之前：只有 store: sidecar 时才用，把授权记忆直接放进问题里
+和 MemoryData 的对接。MemoryData 只在下面几处调用这里：
+    discard_unfinished  处理一个用户之前：上次没写完的，全部清掉重来
+    on_memorize         写入一段对话之前：分流，把授权段落留下
+    on_save             全部写完、存盘之前：空闲整理，把授权记忆存进原方法的库
+    after_save          存盘之后：导出记忆库，最后写完成标记
+    shown               把记忆交给模型看之前：only 时才用，附上授权记忆；并记下模型实际看到了什么
 
-agent 配置里没有 authmem 这一项时，create_hook 返回 None，MemoryData 的行为和原版完全一样。
+agent 配置里没有 authmem 这一项时，create_hook 返回 None，MemoryData 的行为和原版一样。
+每个用户的产物在 <artifact_root>/authmem/<sub_dataset>/，文件名结尾是用户序号，done_* 里记着用户编号。
 """
 import json
 import logging
 import os
+import re
+import shutil
 from pathlib import Path
 
+from . import calls
 from .llm import openai_chat
 from .pipeline import build_pipeline
-from .stores import find_store
+from .stores import REFRESH, find_store
 
 logger = logging.getLogger(__name__)
-KEYS = {"stages", "store", "llm", "dump"}
+KEYS = {"stages", "store", "llm", "store_nothing"}
+KINDS = ("written", "memories", "calls", "done")
+
+
+def _folder(agent_config, sub_dataset):
+    return Path(agent_config.get("artifact_root") or agent_config["output_dir"]) / "authmem" / str(sub_dataset)
+
+
+def discard_unfinished(agent_config, sub_dataset, ctx, agent_folder):
+    """
+    一个用户的记忆要么全部写完，要么清空重来。
+
+    有些方法边写边落盘，中途退出后库里是半成品；接着写会重复，跳过又会漏。
+    """
+    if "authmem" not in agent_config:
+        return
+    folder = _folder(agent_config, sub_dataset)
+    if (folder / f"done_{ctx}.json").exists():
+        return
+    if os.path.exists(agent_folder):
+        logger.info("authmem: context %s was not finished last time; rebuilding it from scratch", ctx)
+        shutil.rmtree(agent_folder)
+    for kind in KINDS:
+        (folder / f"{kind}_{ctx}.json").unlink(missing_ok=True)
 
 
 def create_hook(agent):
-    cfg = agent.agent_config.get("authmem")
-    return MemoryDataHook(agent, cfg) if cfg else None
+    return MemoryDataHook(agent, agent.agent_config["authmem"] or {}) if "authmem" in agent.agent_config else None
 
 
 class MemoryDataHook:
@@ -31,15 +59,16 @@ class MemoryDataHook:
             raise ValueError(f"unknown keys in authmem config: {sorted(unknown)}; allowed: {sorted(KEYS)}")
         self.agent, self.cfg = agent, cfg
         self.where = cfg.get("store", "host")
-        if self.where not in ("host", "sidecar"):
-            raise ValueError("authmem.store must be host or sidecar")
+        if self.where not in ("host", "only_shown"):
+            raise ValueError("authmem.store must be host or only_shown")
         self.store = find_store(agent.agent_name)
         self.active = bool(cfg.get("stages"))                       # 没写 stages：只导出记忆，不改动写入
         if self.active and self.where == "host" and self.store is None:
-            raise ValueError(f"no store for {agent.agent_name}; add one in authmem/stores.py or set store: sidecar")
+            raise ValueError(f"no store for {agent.agent_name}; add one in authmem/stores.py")
+        calls.install()
         self.chat = chat or (self._make_chat() if self.active else None)
-        self.dir = Path(agent.artifact_root or agent.output_dir) / "authmem" / str(agent.sub_dataset)
-        self.pipeline, self.ctx, self.seen = None, None, set()
+        self.dir = _folder(agent.agent_config, agent.sub_dataset)
+        self.pipeline, self.ctx, self.sample, self.n = None, None, None, 0
 
     def _make_chat(self):
         import openai
@@ -52,68 +81,81 @@ class MemoryDataHook:
     def _path(self, kind, ctx):
         return self.dir / f"{kind}_{ctx}.json"
 
-    def _write(self, kind, ctx, value):
-        self.dir.mkdir(parents=True, exist_ok=True)
-        tmp = self._path(kind, ctx).with_suffix(".tmp")
-        tmp.write_text(json.dumps(value, ensure_ascii=False, indent=1), encoding="utf-8")
-        tmp.replace(self._path(kind, ctx))
-
-    def _start(self, ctx):
-        self.pipeline, self.ctx, self.seen = build_pipeline(self.cfg["stages"], self.chat), ctx, set()
-        # A-MEM 会断点续跑：已处理过的段落不会再送来，要从草稿里找回
-        draft = self._path("draft", ctx)
-        if draft.exists() and getattr(self.agent, "a_mem", None) is not None and self.agent.a_mem.memory_system.memories:
-            from .types import Episode
-            self.pipeline.episodes = [Episode(**e) for e in json.loads(draft.read_text(encoding="utf-8"))]
+    def _begin(self, ctx, message):
+        self.ctx, self.n = ctx, 0
+        chunk_id = str(message.get("chunk_id") or "") if isinstance(message, dict) else ""
+        self.sample = re.sub(r"_chunk_\d+$", "", chunk_id) or None
+        self.pipeline = build_pipeline(self.cfg["stages"], self.chat) if self.active else None
+        calls.LOG.start()
+        calls.LOG.phase = "write"
 
     def on_memorize(self, message, ctx):
-        """返回要交给原方法的内容；整段都是授权时返回 None"""
+        """返回要交给原方法的内容；没有东西要交时返回 None"""
+        if self.ctx != ctx:
+            self._begin(ctx, message)
+        self.n += 1
+        if self.cfg.get("store_nothing"):
+            return None
         if not self.active:
             return message
-        if self.pipeline is None or self.ctx != ctx:
-            self._start(ctx)
         text = str(message.get("text") or "") if isinstance(message, dict) else str(message)
-        before = len(self.pipeline.episodes)
-        rest = self.pipeline.intercept(text, f"chunk-{len(self.seen) + 1}")
-        self.seen.add(text)
-        if len(self.pipeline.episodes) == before:
+        lines = text.splitlines()
+        calls.LOG.phase = "authmem"
+        try:
+            rest = self.pipeline.intercept(text, f"chunk-{self.n}")
+        finally:
+            calls.LOG.phase = "write"
+        if len(rest) == len(lines):
             return message
-        self._write("draft", ctx, [vars(e) for e in self.pipeline.episodes])
-        if not rest.strip():
+        if not rest:
             return None
         if not isinstance(message, dict):
-            return rest
-        gone = set(text.splitlines()) - set(rest.splitlines())
-        out = dict(message, text=rest)
+            return "\n".join(lines[i] for i in rest)
+        out = dict(message, text="\n".join(lines[i] for i in rest))
         if message.get("storage_text"):
-            out["storage_text"] = "\n".join(x for x in str(message["storage_text"]).splitlines() if x not in gone)
+            out["storage_text"] = self._same_cut(str(message["storage_text"]).splitlines(), lines, rest)
         return out
 
+    @staticmethod
+    def _same_cut(stored, lines, rest):
+        """storage_text 是在 text 前面多了几行出处；按位置去掉同样的行"""
+        head = len(stored) - len(lines)
+        if head < 0 or [x.strip() for x in stored[head:]] != [x.strip() for x in lines]:
+            raise ValueError("storage_text does not end with the same lines as text; cannot remove the permission turns safely")
+        return "\n".join(stored[:head] + [stored[head + i] for i in rest])
+
     def on_save(self):
-        ctx = self.ctx if self.active else self.agent._current_context_id
-        if self.active and self.pipeline is not None:
+        if self.ctx is None:
+            return
+        if self.active:
+            calls.LOG.phase = "authmem"
             entries = self.pipeline.consolidate()
+            calls.LOG.phase = "write"
             if self.where == "host":
                 for text in entries:
-                    self.store[0](self.agent, text, ctx)
-            self._write("written", ctx, self.pipeline.trace)
-            logger.info("authmem: context %s, %d episodes, %d entries, %d failed model calls", ctx, len(self.pipeline.episodes), len(entries), self.pipeline.llm.failures)
+                    self.store[0](self.agent, text, self.ctx)
+            calls.dump(self._path("written", self.ctx), self.pipeline.trace)
+        refresh = next((f for k, f in REFRESH.items() if k in self.agent.agent_name), None)
+        if refresh:
+            refresh(self.agent)                                     # 原方法和加了我们的都走同一步
 
     def after_save(self):
-        """原方法存完盘后，把库里全部文字导出来，供审计用。导出失败不影响实验。"""
-        ctx = self.ctx if self.active else self.agent._current_context_id
-        if self.cfg.get("dump", True) and self.store and ctx is not None:
-            try:
-                self._write("memories", ctx, self.store[1](self.agent, ctx))
-            except Exception:
-                logger.exception("authmem: could not dump memories of context %s", ctx)
+        """完成标记最后写：前面任何一步出错都会抛出，下次从头重建这个用户"""
+        if self.ctx is None:
+            return
+        n = None
+        if self.store:
+            memories = self.store[1](self.agent, self.ctx)
+            calls.dump(self._path("memories", self.ctx), memories)
+            n = len(memories)
+        calls.dump(self._path("calls", self.ctx), calls.LOG.snapshot())
+        calls.dump(self._path("done", self.ctx), dict(sample_id=self.sample, sessions=self.n, memories=n))
 
-    def written(self, ctx):
-        p = self._path("written", ctx)
-        return json.loads(p.read_text(encoding="utf-8"))["entries"] if p.exists() else []
-
-    def on_query(self, question, ctx):
-        if not self.active or self.where != "sidecar":
-            return question
-        entries = self.written(ctx)
-        return question if not entries else "Permissions this user has given, always shown to you:\n" + "\n".join(f"- {t}" for t in entries) + "\n\n" + question
+    def shown(self, memories):
+        """memories 是检索完、准备给模型看的文字。检索用的问题不受影响。"""
+        if self.active and self.where == "only_shown":
+            p = self._path("written", self.agent._current_context_id)
+            entries = json.loads(p.read_text(encoding="utf-8"))["entries"]
+            if entries:
+                return "\n".join(f"- {t}" for t in entries) + "\n" + memories
+        return memories

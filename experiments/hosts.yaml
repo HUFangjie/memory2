@@ -1,7 +1,9 @@
 # 原方法清单：名字 -> MemoryData 的配置文件，以及需要改的设置
+#   code  代码在 methods/ 下的哪个文件夹（和名字相同时不写）
+#   note  跑之前要知道的事，--dry-run 会打印
 long_context: {config: config/reference_long_context_agent.yaml}      # 参照：原话全给
 bm25:         {config: config/reference_simple_rag_bm25.yaml}         # 参照：检索原话
-embedding:    {config: config/reference_embedding_rag.yaml}           # 参照：检索原话
+embedding:    {config: config/reference_embedding_rag.yaml, code: embedding_rag}    # 参照：检索原话
 
 mem0:         {config: config/sequential_mem0.yaml}
 simplemem:    {config: config/hybrid_simplemem.yaml}
@@ -10,6 +12,7 @@ lightmem:
   # 所以下面几项要一起开。原版切分话题要另外下载 llmlingua-2；我们的数据一段会话就是一个话题，这一步省掉。
   # messages_use 用 hybrid：只看用户的话会丢掉"他同意的是什么"，等于故意让它写宽。
   config: config/hybrid_lightmem.yaml
+  note: 对话模型和向量模型只能共用一个密钥；写入时的长度上限固定为 1024
   set:
     lightmem_ingest_mode: pipeline
     lightmem_session_as_topic: true
@@ -24,7 +27,12 @@ memoryos:
   # 一段话题要积累到一定热度才会总结成画像，默认 5 大约要 7 段同话题对话。我们每人只有 15-20 段，
   # 用默认值它几乎不总结，只存原话。降到 1.5 后，同一话题有两段对话就会总结。
   config: config/hybrid_memoryos.yaml
+  note: 调用模型失败时会自己退回到截取原文，不报错；汇总表的"写入不完整"能查出来
   set: {memoryos_heat_threshold: 1.5}
-memochat:     {config: config/sequential_memochat.yaml}
-a_mem:        {config: config/hybrid_a_mem.yaml}
+memochat:
+  config: config/sequential_memochat.yaml
+  note: 调用模型失败时会自己退回到截取原文，不报错；汇总表的"写入不完整"能查出来
+a_mem:
+  config: config/hybrid_a_mem.yaml
+  note: 回答时固定温度 0、长度上限 1000，--temperature 和 --answer-tokens 对回答不起作用
 memtree:      {config: config/topological_memtree.yaml}

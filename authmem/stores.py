@@ -2,6 +2,7 @@
 把写好的授权记忆存进各方法自己的记忆库，之后由原方法自己检索。
 每种方法两个函数：add 存一条，dump 列出库里全部文字（审计用）。
 加一种新方法：写这两个函数，放进 STORES，键名要能在 agent_name 里找到。
+add 不能顺手改动检索方式，否则加了我们的和原方法就不公平了。
 """
 import time
 
@@ -71,8 +72,17 @@ def a_mem_add(agent, text, ctx):
     host = agent.a_mem
     note = MemoryNote(content=text, keywords=["permission", "ask first"], context="Standing permission given by the user", tags=["permission"],
                       category="permission", timestamp=time.strftime("%Y%m%d%H%M"))
-    host.memory_system.memories[note.id] = note
-    host._rebuild_hybrid_retriever()
+    host.memory_system.memories[note.id] = note                   # 索引由 a_mem_refresh 统一重建
+
+
+def a_mem_refresh(agent):
+    """
+    按配置的检索方式重建索引，和重新加载时是同一个函数。
+
+    原方法和加了我们的都要走这一步。A-MEM 边写边建的索引和重新加载后的索引拼法不同，
+    不统一的话，首次运行和续跑、两组之间的检索结果都会不一样。
+    """
+    agent.a_mem.refresh_retriever()
 
 
 def a_mem_dump(agent, ctx):
@@ -91,6 +101,9 @@ def memtree_dump(agent, ctx):
 STORES = {"mem0": (mem0_add, mem0_dump), "simplemem": (simplemem_add, simplemem_dump), "lightmem": (lightmem_add, lightmem_dump),
           "memoryos": (memoryos_add, memoryos_dump), "memochat": (memochat_add, memochat_dump), "a_mem": (a_mem_add, a_mem_dump),
           "memtree": (memtree_add, memtree_dump)}
+
+
+REFRESH = {"a_mem": a_mem_refresh}                                # 写完以后要统一重建索引的方法
 
 
 def find_store(agent_name):

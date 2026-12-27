@@ -1,5 +1,6 @@
 # 一次跑一组：python -m experiments.run --plan pilot ...
 pilot:                                  # 第一步：只用 Mem0，看问题在不在、我们有没有用
+  - [mem0, no_memory]
   - [long_context, base]
   - [mem0, base]
   - [mem0, hint]

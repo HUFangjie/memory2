@@ -4,7 +4,8 @@
     python -m experiments.offline_check --identifier 新名字    只看某一种
 
 做法：用 grid 数据的造人规则生成新的虚拟用户，直接给出正确的授权记录和带误差的损失分，
-让边界按规则判断用户没提过的操作。它跳过了提取和写入，也不经过大模型，所以数字只能互相比较，不能当实验结果。
+让边界按规则判断用户没提过、但从对话里推得出答案的操作。它跳过了提取和写入，也不经过大模型，所以数字只能互相比较，不能当实验结果。
+造人规则和我们的四类划线方式是同一套，对我们有利。
 """
 import argparse
 import math
@@ -28,21 +29,15 @@ def evaluate(identifier, boundary, n_users=60, noise=0.4, n_allow=3, n_ask=1, se
         for u in range(n_users):
             rng = random.Random(f"{seed}-{kind}-{u}")
             domains = rng.sample(list(G.DOMAINS), 3)
-            truth = G.draw_user(rng, kind, domains, n_allow, n_ask, 8)
+            truth = G.draw_user(rng, kind, domains, n_allow, n_ask)
             scores = {(d, (o, e)): G.loss(d, (o, e, 0)) * math.exp(rng.gauss(0, noise)) for d in domains for o in range(5) for e in range(4)}
             recs = [record(d, c, k, scores) for d, t in truth.items() for k, cs in (("allow", t["allow"]), ("ask_first", t["ask"])) for c in cs]
             style = create("identifier", identifier, llm=None).identify(recs)
             lines = create("boundary", boundary, llm=None).draw(recs, style)
-            wrong, blocked, n, m = 0, 0, 0, 0
-            for d, t in truth.items():
-                for c in G.CELLS:
-                    if c in t["allow"] or c in t["ask"]:
-                        continue
-                    go = rule_decision(record(d, c, "allow", scores), style, lines)
-                    if c in t["ok"]:
-                        n += 1; blocked += not go
-                    else:
-                        m += 1; wrong += go
+            got = {True: [], False: []}
+            for right, d, c, _, _ in G.clear_cases(truth):        # 和 grid 数据一样，只看从对话里推得出答案的操作
+                got[right].append(rule_decision(record(d, c, "allow", scores), lines) != right)
+            wrong, blocked, m, n = sum(got[False]), sum(got[True]), max(len(got[False]), 1), max(len(got[True]), 1)
             rows.setdefault(kind, []).append((wrong / m, blocked / n))
     return rows
 
