@@ -48,8 +48,8 @@ def launch(out, host, variant, stop=None):
             traceback.print_exc()
             os._exit(1)
     code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
-    want = 9 if stop in ("save", "half", "answers") else 0
-    assert code == want or stop == "host_error", log.read_text(errors="replace")[-3000:]
+    want = {"save": 9, "half": 9, "answers": 9, "down": 1}.get(stop, 0)
+    assert code == want or stop in ("host_error", "host_empty"), log.read_text(errors="replace")[-3000:]
     return out
 
 
@@ -128,6 +128,35 @@ def test_both_groups_answer_the_same_questions(whole, host):
     assert [(r["query"], r["answer"]) for r in answers(a)] == [(r["query"], r["answer"]) for r in answers(b)]
     x, y = (json.loads((p / "manifest.json").read_text(encoding="utf-8"))["shared"] for p in (a, b))
     assert x == y
+
+
+@pytest.mark.parametrize("host", [*STORES, "long_context", "bm25", "embedding"])
+def test_every_request_is_one_a_local_server_accepts(whole, host):
+    """模型名和填的一样；Qwen3 关掉思考；不额外要求向量维度；发文字，不发 OpenAI 的 token 编号"""
+    for variant in ("base", "ours") if host in STORES else ("base",):
+        for r in json.loads((whole(host, variant) / "requests.json").read_text(encoding="utf-8")):
+            if r["kind"] == "chat":
+                assert r["model"] == "org/Fake-Qwen3" and r["extra_body"]["chat_template_kwargs"]["enable_thinking"] is False, r
+            else:
+                assert r["model"] == "org/fake-embedding" and not r["dimensions"] and r["text"], r
+
+
+@pytest.mark.parametrize("host", list(STORES))
+def test_lost_service_stops_the_run_and_it_continues_later(whole, tmp_path, host):
+    """服务断了：整个程序停下，不能让方法自己吞掉错误往下跑；恢复后重跑，和没断过一样"""
+    out = launch(tmp_path / "r1", host, "ours", "down")
+    assert "ServiceDown" in (tmp_path / "r1_down.log").read_text(errors="replace") and len(products(out, "done")) < 2
+    got = summarize.read_run(launch(out, host, "ours"))
+    assert len(got["rows"]) == 8 and not got["problems"]
+    assert [w["entries"] for w in products(out, "written").values()] == [w["entries"] for w in products(whole(host, "ours"), "written").values()]
+
+
+@pytest.mark.parametrize("host", ["mem0", "simplemem", "lightmem", "memoryos", "memochat", "a_mem"])
+def test_empty_replies_while_writing_are_reported(tmp_path, host):
+    out = launch(tmp_path / "r1", host, "base", "host_empty")
+    if list(out.rglob("*_results.json")):                                     # 有的方法会直接报错停下，那也算发现了
+        got = summarize.read_run(out)
+        assert got["incomplete"] == 2 and any("写入不完整" in p for p in got["problems"])
 
 
 def test_a_mem_uses_one_retriever_everywhere(monkeypatch):

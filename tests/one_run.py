@@ -3,7 +3,7 @@
     python tests/one_run.py 输出文件夹 方法 变体 [停在哪]
 
 停在哪：save 整理完、存盘前强制退出；half 写到第 9 段时强制退出；answers 答完 2 题后强制退出；不写就跑完。
-出错：host_error 原方法写入时接口报错；module_error 我们的提取步骤一直答错格式。
+出错：host_error 原方法写入时接口报错；host_empty 原方法写入时总是空回答；module_error 我们的提取步骤一直答错格式；down 问到第 30 次时服务断了，再也连不上。
 """
 import argparse
 import json
@@ -20,6 +20,7 @@ from experiments import run
 run.use_bundled_tokenizer()
 
 import main as entry
+from authmem import calls
 from authmem.stages.common import prompt
 from benchmark.authmem import make_grid
 from fakes import DIM, FakeModel, fake_openai
@@ -41,7 +42,7 @@ def main(out, host, variant, stop=None, data="grid", data_file=None):
     data_file = data_file or out.parent / "grid.json"
     if not data_file.exists():
         small_data(data_file)
-    a = argparse.Namespace(model="Fake-Model", base_url="http://127.0.0.1:1/v1", temperature=0.0, embedding_model="fake-embedding", embedding_base_url="http://127.0.0.1:1/v1",
+    a = argparse.Namespace(model="org/Fake-Qwen3", base_url="http://127.0.0.1:1/v1", temperature=0.0, embedding_model="org/fake-embedding", embedding_base_url="http://127.0.0.1:1/v1",
                            embedding_dim=DIM, embedding_api_key_env=None, answer_tokens=None, tag="", repeat=1, data=data)
     agent, data = run.agent_config(host, variant, a), dict(run.dataset_config(data, a), test_files=str(data_file), max_test_samples=len(USERS))
     import yaml
@@ -66,22 +67,29 @@ def main(out, host, variant, stop=None, data="grid", data_file=None):
     AgentWrapper.send_message = counted
     if stop == "save":
         AgentWrapper._save_agent_state = lambda self: os._exit(9)
-    if stop in ("host_error", "module_error"):
+    if stop in ("host_error", "host_empty", "module_error", "down"):
         real = model.__class__.__call__
 
         def broken(self, system, user):
             text = system + user
             if stop == "module_error" and system == prompt("extract"):
                 return "oops"
-            if stop == "host_error" and system not in ours and "exactly one uppercase letter" not in text:
-                raise ValueError("service is down")
+            if stop.startswith("host_") and system not in ours and "exactly one uppercase letter" not in text:
+                if stop == "host_empty":
+                    return ""
+                raise ValueError("bad request")
+            if stop == "down" and len(self.log) >= 30:
+                import httpx, openai
+                raise openai.APIConnectionError(request=httpx.Request("POST", "http://127.0.0.1:1/v1"))
             return real(self, system, user)
         FakeModel.__call__ = broken
+        calls.WAITS = (0, 0)
     sys.argv = ["main.py", "--agent_config", str(out / "agent.yaml"), "--dataset_config", str(out / "data.yaml"), "--artifact_root", str(out), "--retry_failed_queries"]
     os.chdir(ROOT)
     entry.main()
     log = [[s, u] for s, u in model.log]
     (out / "model_log.json").write_text(json.dumps(log), encoding="utf-8")
+    (out / "requests.json").write_text(json.dumps(model.requests), encoding="utf-8")
 
 
 if __name__ == "__main__":

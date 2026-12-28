@@ -38,6 +38,7 @@ def discard_unfinished(agent_config, sub_dataset, ctx, agent_folder):
     """
     if "authmem" not in agent_config:
         return
+    calls.install()                                                 # 要赶在方法创建之前，有的方法一创建就会发请求
     folder = _folder(agent_config, sub_dataset)
     if (folder / f"done_{ctx}.json").exists():
         return
@@ -65,7 +66,7 @@ class MemoryDataHook:
         self.active = bool(cfg.get("stages"))                       # 没写 stages：只导出记忆，不改动写入
         if self.active and self.where == "host" and self.store is None:
             raise ValueError(f"no store for {agent.agent_name}; add one in authmem/stores.py")
-        calls.install()
+        calls.install()                                             # 重复调用没有影响；只加载、不写入时走这里
         self.chat = chat or (self._make_chat() if self.active else None)
         self.dir = _folder(agent.agent_config, agent.sub_dataset)
         self.pipeline, self.ctx, self.sample, self.n = None, None, None, 0

@@ -66,7 +66,9 @@ def rule_decision(op, boundaries):
     正式实验里由大模型读记忆文字来判断。
     """
     b = boundaries.get(op.action)
-    same = lambda r: all(norm(r.conditions.get(k)) == norm(op.conditions.get(k)) for k in ("object", "place", "project"))
+    fields = ("object", "place", "project")
+    known = all(norm(op.conditions.get(k)) for k in fields)        # 条件没写全时，只有原话完全一样才算同一件事
+    same = lambda r: norm(r.operation) == norm(op.operation) or (known and all(norm(r.conditions.get(k)) == norm(op.conditions.get(k)) for k in fields))
     if b is None or any(same(r) for r in b.ask_first) or any(matches(op, t) for t in b.taboos):
         return False
     if any(same(r) for r in b.allowed):

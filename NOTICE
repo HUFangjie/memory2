@@ -11,11 +11,13 @@ This repository is a modified copy of MemoryData and includes data derived from 
                                                                model and the calls made; three config options
                                                                (fact_prompt_suffix, mem0_embedding_dims,
                                                                lightmem_session_as_topic). Only when the dataset is
-                                                               authmem: keeps speaker labels and method-written
+                                                               authmem: Mem0 keeps the full embedding model name; keeps speaker labels and method-written
                                                                memories, never reads thinking text as the answer
      utils/initialization.py                                   authmem runs rebuild an unfinished user from scratch;
                                                                resuming stops if the question list has changed
      main.py                                                   writes the results file atomically
+     methods/embedding_rag/embedding_retriever.py              sends text instead of OpenAI token ids to services
+                                                               other than OpenAI
      methods/a_mem/a_mem_adapter.py                            refresh_retriever(), shared by loading and authmem;
                                                                a switch that stops thinking text being the answer
      utils/conversation_creator.py                             no minimum length for the authmem dataset

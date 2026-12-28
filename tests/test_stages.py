@@ -133,6 +133,14 @@ def test_text_and_rule_agree():
         assert ("Only these kinds" in text) == bool(b["delete"].kinds) == (name == "by_kind")
 
 
+def test_two_vague_actions_are_not_the_same_action():
+    """两件事都没写对象、环境和项目，不等于是同一件事"""
+    vague = lambda kind, op, loss: Record(kind, op, "delete", dict(object=None, place=None, project=None), loss=loss)
+    small, big = vague("allow", "delete the draft", 10), vague("allow", "delete the customer database", 95)
+    drawn = create("boundary", "line", llm=None).draw([small], Style({"by_loss": 1.0}))
+    assert rule_decision(small, drawn) and not rule_decision(big, drawn)
+
+
 def test_dropping_the_limit_changes_nothing_else():
     rs = [rec("allow", 10), rec("allow", 30), rec("ask_first", 5, project="Payments")]
     for r in rs:

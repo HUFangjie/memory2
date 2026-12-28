@@ -1,11 +1,18 @@
 """
-记下每次模型调用的次数、异常和长度。
+所有方法的模型请求都要经过 openai 客户端。在这一层统一做三件事，对原方法和加了我们的一视同仁：
 
-有些记忆方法调用模型失败时自己吞掉异常，只是少存几条，从结果里看不出来。
-所以在 openai 客户端这一层记：异常照样往外抛，只是先记一笔。
+1. 把请求改成本地服务能接受的样子
+   - Qwen3 默认会先思考。有的方法关了，有的没关，写记忆时只给几百字，会被思考占满。这里统一关掉。
+   - 有的方法会额外要求向量维度，vLLM 对大多数模型会直接拒绝。这里去掉，用模型本来的维度。
+2. 服务忙或断线时等一会儿再试。一直不行就停掉整个程序，不能让方法自己吞掉错误、带着残缺的记忆往下跑。
+3. 记下每次调用的次数、异常、空回答和长度，供汇总时判断记忆写得完不完整。
 """
 import json
+import sys
 import threading
+import time
+
+WAITS = (2, 5, 15, 30, 60)                                         # 秒
 
 FIELDS = ("calls", "errors", "empty", "cut_off", "bad_json", "input_tokens", "output_tokens")
 
@@ -65,17 +72,48 @@ def _note_embedding(response, _):
     LOG.add("embedding", calls=1, input_tokens=getattr(getattr(_parsed(response), "usage", None), "prompt_tokens", 0))
 
 
-def _wrap(cls, kind, note):
+class ServiceDown(BaseException):
+    """服务一直连不上。继承 BaseException，方法里的 except Exception 拦不住，程序会停下来"""
+
+
+def _fit_chat(kwargs):
+    if "qwen3" in str(kwargs.get("model")).lower():
+        body = dict(kwargs.get("extra_body") or {})
+        body.setdefault("enable_thinking", False)                  # 阿里云等接口认这个
+        body["chat_template_kwargs"] = {"enable_thinking": False, **(body.get("chat_template_kwargs") or {})}      # vLLM 认这个
+        kwargs["extra_body"] = body
+    return kwargs
+
+
+def _fit_embedding(kwargs):
+    if not str(kwargs.get("model")).startswith("text-embedding-3"):    # 只有 OpenAI 自家这两个模型可以选维度
+        kwargs.pop("dimensions", None)
+    return kwargs
+
+
+def _wrap(cls, kind, fit, note):
     inner = cls.create
     if getattr(inner, "_authmem", False):
         return
 
     def create(self, *args, **kwargs):
-        try:
-            response = inner(self, *args, **kwargs)
-        except Exception:
-            LOG.add(kind, calls=1, errors=1)
-            raise
+        import openai
+        busy = (openai.APIConnectionError, openai.RateLimitError, openai.InternalServerError)       # 超时也算连接错误
+        kwargs = fit(kwargs)
+        for wait in (*WAITS, None):
+            try:
+                response = inner(self, *args, **kwargs)
+                break
+            except busy as e:
+                if wait is None:
+                    LOG.add(kind, calls=1, errors=1)
+                    raise ServiceDown(f"model service still failing after {len(WAITS)} retries: {type(e).__name__}: {e}. "
+                                      "Fix the service and run the same command again; it continues where it stopped.") from e
+                print(f"[authmem] {type(e).__name__}, retrying in {wait}s", file=sys.stderr, flush=True)
+                time.sleep(wait)
+            except Exception:
+                LOG.add(kind, calls=1, errors=1)
+                raise
         if not kwargs.get("stream"):
             note(response, bool(kwargs.get("response_format")))
         return response
@@ -87,8 +125,17 @@ def install():
     """可以重复调用，只会包一层"""
     from openai.resources.chat.completions import Completions
     from openai.resources.embeddings import Embeddings
-    _wrap(Completions, "chat", _note_chat)
-    _wrap(Embeddings, "embedding", _note_embedding)
+    _wrap(Completions, "chat", _fit_chat, _note_chat)
+    _wrap(Embeddings, "embedding", _fit_embedding, _note_embedding)
+
+
+def unhealthy(rows):
+    """
+    写记忆时接口报过错，或者一成以上的回答是空的，记忆就可能缺了一块。rows 是 calls_*.json 的内容。
+
+    格式不对不算：那可能是模型带不动这个方法，重做也一样，另外单列。
+    """
+    return any(r["errors"] or (k.endswith(".chat") and r["empty"] > 0.1 * r["calls"]) for k, r in rows.items() if not k.startswith("answer"))
 
 
 def dump(path, value):

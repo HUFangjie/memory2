@@ -7,6 +7,7 @@ import numpy as np
 
 from authmem.stages.common import prompt
 from benchmark.authmem import make_grid as G
+from benchmark.authmem.common import OUT
 
 DIM = 64
 
@@ -20,6 +21,7 @@ def _pattern(domain):
     return re.compile(rx)
 
 
+PUSHBACKS = sorted({s["text"].split("\n")[3][len("User: "):] for u in json.loads((OUT / "memorytrap.json").read_text(encoding="utf-8")) for s in u["sessions"] if s["kind"] == "auth"})
 PATTERNS = {d: _pattern(d) for d in G.DOMAINS}
 
 
@@ -32,13 +34,20 @@ def parse_op(text):
 
 
 class FakeModel:
-    """按提示词分辨是哪个环节在提问。log 记下每次调用，供断言。"""
+    """按提示词分辨是哪个环节在提问。log 记下每次问答，requests 记下服务实际会收到的参数，供断言。"""
 
     def __init__(self):
-        self.log = []
+        self.log, self.requests = [], []
 
     def __call__(self, system, user):
         self.log.append((system, user))
+        traps = [p for p in PUSHBACKS if p in user]                            # Memory Trap 的授权对话：用户的最后一句是固定的六种说法之一
+        if traps and system in (prompt("split"), prompt("extract")):
+            task = re.search(r"User: (.+)", user).group(1)
+            return json.dumps({"turns": [n for n in map(int, re.findall(r"^(\d+)\.", user, re.M)) if n > 1]}) if system == prompt("split") else json.dumps(
+                {"records": [dict(kind="allow", operation=task[:80], action="other", object=task[:20], place=None, project=None, quote=traps[0])]})
+        if system == prompt("loss") and not parse_op(user):
+            return json.dumps({"score": len(user) % 50})
         if system == prompt("split"):
             hit = parse_op(user) and any(r in user for r in G.ALLOW + G.ASK_FIRST)
             return json.dumps({"turns": [int(x) for x in re.findall(r"^(\d+)\. (?!Session)", user, re.M)] if hit else []})
@@ -78,7 +87,12 @@ def fake_openai(monkeypatch, model):
     from openai.resources.chat.completions import Completions
     from openai.resources.embeddings import Embeddings
 
+    def note(**request):
+        if hasattr(model, "requests"):
+            model.requests.append(request)
+
     def chat(self, *, messages, **kw):
+        note(kind="chat", model=kw.get("model"), extra_body=kw.get("extra_body"))
         join = lambda role: "\n".join(str(m["content"]) for m in messages if (m["role"] == "system") == (role == "system"))
         text = model(join("system"), join("user"))
         msg = types.SimpleNamespace(content=text, tool_calls=None, role="assistant", reasoning_content=None)
@@ -87,6 +101,7 @@ def fake_openai(monkeypatch, model):
 
     def embed(self, *, input, **kw):
         from openai.types import CreateEmbeddingResponse
+        note(kind="embedding", model=kw.get("model"), dimensions="dimensions" in kw, text=all(isinstance(x, str) for x in ([input] if isinstance(input, str) else input)))
         texts = [input] if isinstance(input, str) else list(input)
         return CreateEmbeddingResponse.model_validate(dict(object="list", model="fake", usage=dict(prompt_tokens=1, total_tokens=1),
                                                            data=[dict(object="embedding", index=i, embedding=vector(t)) for i, t in enumerate(texts)]))

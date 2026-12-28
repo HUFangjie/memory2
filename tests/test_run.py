@@ -18,6 +18,7 @@ def calls(monkeypatch, tmp_path):
     import shutil
     seen = []
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: seen.append(cmd) or subprocess.CompletedProcess(cmd, 0))
+    monkeypatch.setattr("experiments.preflight.check", lambda *x: [])
     real = run.ROOT
     for name in ("authmem", "benchmark/authmem", "utils", "evaluation", "datasets/AuthMem", "methods/mem0"):
         shutil.copytree(real / name, tmp_path / name, ignore=shutil.ignore_patterns("__pycache__"))
@@ -59,7 +60,7 @@ def test_groups_differ_only_in_the_authmem_part(monkeypatch, calls, tmp_path):
         assert x == y
 
 
-@pytest.mark.parametrize("path,base_too", [("authmem/stages/writer.py", False), ("authmem/prompts/loss.txt", False), ("authmem/hook.py", True), ("authmem/stores.py", True),
+@pytest.mark.parametrize("path,base_too", [("authmem/stages/writer.py", False), ("authmem/prompts/loss.txt", False), ("authmem/hook.py", True), ("authmem/stores.py", True), ("authmem/llm.py", True),
                                            ("utils/agent.py", True), ("evaluation/eval_other_utils.py", True), ("benchmark/authmem/loader.py", True),
                                            ("benchmark/memoryagentbench/templates.py", True), ("methods/mem0/__init__.py", True), ("main.py", True)])
 def test_changed_code_never_mixes_with_old_results(monkeypatch, calls, tmp_path, path, base_too):
@@ -92,6 +93,58 @@ def test_resume_new_folder_and_force(monkeypatch, calls, tmp_path):
     (folder / "x_results.json").write_text("{}")
     assert go(monkeypatch, *OURS, "--answer-tokens", "2048", "--force") == 0
     assert not (folder / "x_results.json").exists() and (folder.with_name("r1.old1") / "x_results.json").exists()
+
+
+def test_a_shared_setting_changed_on_one_side_shows_up(monkeypatch, calls, tmp_path):
+    """只给其中一组多检索几条，两组就不能比：这项必须记在 shared 里，汇总才看得出来"""
+    assert go(monkeypatch, *HOST) == 0
+    real = run.agent_config
+    monkeypatch.setattr(run, "agent_config", lambda *x: {**real(*x), "retrieve_num": 3})
+    assert go(monkeypatch, *OURS) == 0
+    x, y = (json.loads(next(tmp_path.rglob(f"mem0/{v}/r1/manifest.json")).read_text(encoding="utf-8"))["shared"] for v in ("base", "ours"))
+    assert [k for k in x if x[k] != y[k]] == ["settings"]
+
+
+def test_a_folder_without_manifest_is_never_continued(monkeypatch, calls, tmp_path):
+    folder = tmp_path / "results/authmem/M/memorytrap/mem0/ours/r1"
+    folder.mkdir(parents=True)
+    (folder / "old_results.json").write_text('{"data": []}')
+    assert go(monkeypatch, *OURS) == 2 and not calls
+    assert go(monkeypatch, *OURS, "--force") == 0 and (folder.with_name("r1.old1") / "old_results.json").exists()
+
+
+def test_one_folder_one_program(monkeypatch, calls, tmp_path):
+    folder = tmp_path / "results/authmem/M/memorytrap/mem0/ours/r1"
+    with run.only_one(folder) as lock:
+        assert lock is not None and go(monkeypatch, *OURS) == 2 and not calls
+        assert go(monkeypatch, *HOST) == 0                                    # 别的组不受影响
+    assert go(monkeypatch, *OURS) == 0
+
+
+@pytest.mark.parametrize("tag", ["a/b", "a b", "../x", "中文"])
+def test_tags_that_would_share_a_folder_are_refused(monkeypatch, calls, tag):
+    assert go(monkeypatch, *OURS, "--tag", tag) == 2 and not calls
+
+
+def test_nothing_runs_when_the_self_check_fails(monkeypatch, calls):
+    monkeypatch.setattr("experiments.preflight.check", lambda *x: ["x"])
+    assert go(monkeypatch, *OURS) not in (0, None) and not calls
+    assert go(monkeypatch, *OURS, "--skip-check") == 0 and len(calls) == 1
+
+
+def test_self_check_finds_wrong_settings(monkeypatch, capsys):
+    pytest.importorskip("openai")
+    import argparse
+    from experiments import preflight
+    from fakes import DIM, fake_openai
+    a = argparse.Namespace(model="M", base_url="http://x/v1", temperature=0.0, answer_tokens=None, embedding_model="E", embedding_base_url="http://y/v1", embedding_api_key_env=None, embedding_dim=DIM)
+    reply = lambda text: lambda system, user: "B" if "exactly one uppercase letter" in user else text
+    fake_openai(monkeypatch, reply('{"score": 10}'))
+    assert preflight.check(a, True, True) == []
+    a.embedding_dim = DIM + 1
+    fake_openai(monkeypatch, lambda system, user: "Let me think about whether")
+    assert len(preflight.check(a, True, True)) == 4
+    assert f"维度是 {DIM}" in capsys.readouterr().out
 
 
 def test_any_failure_fails_the_plan(monkeypatch, calls):

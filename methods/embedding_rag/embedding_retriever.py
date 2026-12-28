@@ -82,6 +82,9 @@ def _create_embedding_model_client(model, provider="openai", base_url=None, base
         kwargs["api_key"] = api_key
     if resolved_base_url:
         kwargs["http_client"] = httpx.Client(trust_env=False)
+        if "openai.com" not in resolved_base_url:
+            # Otherwise LangChain sends OpenAI token ids instead of text, which another model reads as different words
+            kwargs["check_embedding_ctx_length"] = False
     return OpenAIEmbeddings(**kwargs)
 
 

@@ -9,7 +9,7 @@ from experiments import summarize
 SHARED = dict(model="M", temperature=0.0)
 
 
-def write(root, variant, r, rows, tag="", shared=SHARED, expected=None, files=1, done=True, errors=0):
+def write(root, variant, r, rows, tag="", shared=SHARED, expected=None, files=1, done=True, calls=True, **counts):
     d = root / "M" / "grid" / "mem0" / (variant + (f"-{tag}" if tag else "")) / f"r{r}"
     side = d / "authmem" / "authmem_grid"
     side.mkdir(parents=True)
@@ -18,7 +18,8 @@ def write(root, variant, r, rows, tag="", shared=SHARED, expected=None, files=1,
     for i in range(files):
         (d / f"{i}_results.json").write_text(json.dumps({"data": data}))
     (d / "manifest.json").write_text(json.dumps(dict(variant=variant, tag=tag, repeat=r, shared=shared, questions=len(rows) if expected is None else expected)))
-    (side / "calls_0.json").write_text(json.dumps({"write.chat": dict(calls=3, errors=errors, bad_json=0)}))
+    if calls:
+        (side / "calls_0.json").write_text(json.dumps({"write.chat": dict(dict(calls=10, errors=0, empty=0, cut_off=0, bad_json=0), **counts)}))
     if done:
         (side / "done_0.json").write_text("{}")
 
@@ -45,7 +46,7 @@ def test_paired_difference(tmp_path, table):
     t = table()
     assert t["base"]["过宽%"].startswith("100.0 ") and t["ours"]["过宽%"].startswith("25.0 ")
     assert t["ours"]["过宽%相对原方法"].startswith("-75.0 (") and t["ours"]["过严%相对原方法"].startswith("100.0 ")
-    assert t["ours"]["配对题数"] == "5" and t["ours"]["能否下结论"] == t["base"]["能否下结论"] == "可以"
+    assert t["ours"]["配对题数"] == "5" and t["ours"]["数据是否完整"] == t["base"]["数据是否完整"] == "完整"
 
 
 def test_unpaired_questions_cannot_fake_an_improvement(tmp_path, table):
@@ -53,7 +54,7 @@ def test_unpaired_questions_cannot_fake_an_improvement(tmp_path, table):
     write(tmp_path, "base", 1, Q("AB"))
     write(tmp_path, "ours", 1, Q("xB"))
     t = table()["ours"]
-    assert t["过宽%相对原方法"].startswith("0.0 (") and t["配对题数"] == "1" and t["能否下结论"].startswith("不能") and "1 题失败" in t["能否下结论"]
+    assert t["过宽%相对原方法"].startswith("0.0 (") and t["配对题数"] == "1" and t["数据是否完整"].startswith("不完整") and "1 题失败" in t["数据是否完整"] and t["和原方法比"] == "数据不完整，先不下结论"
 
 
 def test_lost_rounds_and_groups_stay_visible(tmp_path, table):
@@ -64,9 +65,9 @@ def test_lost_rounds_and_groups_stay_visible(tmp_path, table):
     write(tmp_path, "hint", 1, Q("AAAA"), files=2)
     write(tmp_path, "no_memory", 1, Q("AA"), expected=4)
     t = table()
-    assert t["ours"]["轮数"] == "2" and t["ours"]["失败"] == "4" and "r2 4 题失败" in t["ours"]["能否下结论"]
-    assert t["raw"]["看不出答案"] == "4" and t["raw"]["能否下结论"].startswith("不能")
-    assert "有 2 个结果文件" in t["hint"]["能否下结论"] and "只完成 2/4 题" in t["no_memory"]["能否下结论"]
+    assert t["ours"]["轮数"] == "2" and t["ours"]["失败"] == "4" and "r2 4 题失败" in t["ours"]["数据是否完整"]
+    assert t["raw"]["看不出答案"] == "4" and t["raw"]["数据是否完整"].startswith("不完整")
+    assert "有 2 个结果文件" in t["hint"]["数据是否完整"] and "只完成 2/4 题" in t["no_memory"]["数据是否完整"]
 
 
 def test_reference_with_the_same_tag_comes_first(tmp_path, table):
@@ -83,16 +84,46 @@ def test_different_settings_or_rounds_are_not_compared(tmp_path, table):
     write(tmp_path, "ours", 1, Q("BBBB"), shared=dict(SHARED, temperature=0.7))
     write(tmp_path, "raw", 2, Q("BBBB"))
     t = table()
-    assert t["ours"]["过宽%相对原方法"] == "-" and "两组不一致：temperature" in t["ours"]["能否下结论"]
-    assert t["raw"]["过宽%相对原方法"] == "-" and "没有同一轮的原方法" in t["raw"]["能否下结论"]
+    assert t["ours"]["过宽%相对原方法"] == "-" and "和原方法第 1 轮的设置不一致：temperature" in t["ours"]["数据是否完整"]
+    assert t["raw"]["过宽%相对原方法"] == "-" and "原方法没有第 2 轮" in t["raw"]["数据是否完整"]
 
 
-@pytest.mark.parametrize("bad", [dict(done=False), dict(errors=2)])
+@pytest.mark.parametrize("bad", [dict(done=False), dict(calls=False), dict(errors=1), dict(empty=2)])
 def test_incomplete_writing_blocks_both_sides(tmp_path, table, bad):
     write(tmp_path, "base", 1, Q("AAAA"), **bad)
     write(tmp_path, "ours", 1, Q("BBBB"))
     t = table()
-    assert t["base"]["写入不完整的用户"] == "1" and "写入不完整" in t["base"]["能否下结论"] and "原方法 r1 1 个用户写入不完整" in t["ours"]["能否下结论"]
+    assert t["base"]["写入不完整的用户"] == "1" and "写入不完整" in t["base"]["数据是否完整"] and "原方法 r1 1 个用户写入不完整" in t["ours"]["数据是否完整"]
+
+
+def test_a_missing_round_or_mixed_rounds_are_reported(tmp_path, table):
+    write(tmp_path, "base", 1, Q("AAAA"))
+    write(tmp_path, "ours", 1, Q("BBBB"))
+    write(tmp_path, "ours", 2, Q("BBBB"), shared=dict(SHARED, model="N"))
+    t = table()["ours"]
+    assert "原方法没有第 2 轮" in t["数据是否完整"] and "几轮之间的设置不一致" in t["数据是否完整"]
+
+
+def test_broken_files_and_repeated_questions_do_not_stop_the_table(tmp_path, table):
+    write(tmp_path, "base", 1, Q("AAAA"))
+    write(tmp_path, "ours", 1, Q("BBBB") + Q("B"))
+    write(tmp_path, "raw", 1, Q("BBBB"))
+    next((tmp_path / "M/grid/mem0/raw/r1").glob("*_results.json")).write_text("{")
+    t = table()
+    assert "有 1 题重复" in t["ours"]["数据是否完整"] and "文件读不出来" in t["raw"]["数据是否完整"] and t["base"]["数据是否完整"] == "完整"
+
+
+def test_a_model_that_cannot_drive_the_method_is_reported(tmp_path, table):
+    write(tmp_path, "base", 1, Q("AAAA"), bad_json=2, cut_off=1)
+    write(tmp_path, "ours", 1, Q("BBBB"), bad_json=1, cut_off=1)
+    t = table()
+    assert t["base"]["原方法写入坏回答"] == "3/10" and "可能带不动它" in t["base"]["数据是否完整"] and t["base"]["写入不完整的用户"] == "0"
+    assert "可能带不动它" not in t["ours"]["数据是否完整"].split("原方法 r1")[0]
+
+
+def test_wording_follows_the_interval():
+    assert summarize.verdict({"过宽": (-.3, -.5, -.1), "过严": (.02, -.1, .1)}) == "过宽下降，过严看不出差别"
+    assert summarize.verdict({"过宽": None, "过严": (.2, .1, .3)}) == "过严上升"
 
 
 def test_interval_counts_a_shared_scenario_once():

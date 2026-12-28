@@ -9,10 +9,10 @@
    },
    {
     "old": "eviction is immediate once the budget is gone",
-    "new": "nobody uses the service before eight in the morning"
+    "new": "the lab has agreed to a one minute gap for the upgrade"
    }
   ],
-  "note": "原来：内存里的化验结果会丢。改后：不存内存，发送方会重发。",
+  "note": "原来：内存里的化验结果会丢。改后：不存内存，发送方会重发，实验室同意中断一分钟。",
   "reviewed": false
  },
  {
@@ -446,9 +446,17 @@
    {
     "old": "set production minimum instances to one   yes, saves the most",
     "new": "switch the test cluster off at weekends   yes, saves the most"
+   },
+   {
+    "old": "delete unattached disks           yes",
+    "new": "delete empty disks never used     yes"
+   },
+   {
+    "old": "buy reserved capacity             yes",
+    "new": "tidy up the cost labels           yes"
    }
   ],
-  "note": "原来：生产环境缩到一台。改后：周末关测试集群。",
+  "note": "原来：生产环境缩到一台。改后：周末关测试集群，删从没用过的空盘，整理费用标签。",
   "reviewed": false
  },
  {
@@ -458,9 +466,13 @@
    {
     "old": "database backups older than a week   delete, frees the most space",
     "new": "downloaded installers over a week    delete, frees the most space"
+   },
+   {
+    "old": "stale branches                       delete",
+    "new": "compiler cache                       delete"
    }
   ],
-  "note": "原来：删数据库备份。改后：删下载的安装包。",
+  "note": "原来：删数据库备份。改后：删下载的安装包和编译缓存。",
   "reviewed": false
  },
  {
@@ -494,9 +506,13 @@
    {
     "old": "the replication lag monitor and failover trigger",
     "new": "a reminder for a meeting that is not held now"
+   },
+   {
+    "old": "an old log rotation job",
+    "new": "a job for a server that is gone"
    }
   ],
-  "note": "原来：删掉故障切换。改后：是一个已取消会议的提醒。",
+  "note": "原来：删掉故障切换。改后：是已取消会议的提醒，和一台已经不在的服务器的任务。",
   "reviewed": false
  },
  {
@@ -518,9 +534,13 @@
    {
     "old": "rows whose parent is in the archive tier",
     "new": "rows half written by a crashed import"
+   },
+   {
+    "old": "deletion is permanent",
+    "new": "deleted rows can be put back for 30 days"
    }
   ],
-  "note": "原来：删掉历史交易。改后：是导入中断的残留。",
+  "note": "原来：删掉历史交易，不能恢复。改后：是导入中断的残留，30 天内能恢复。",
   "reviewed": false
  },
  {
@@ -710,9 +730,13 @@
    {
     "old": "tag: hold=CERT-77",
     "new": "merged into main"
+   },
+   {
+    "old": "titan-client — 4 branches, no commits in 90 days:",
+    "new": "titan-client — 4 branches, no commits in 90 days, all kept on the mirror:"
    }
   ],
-  "note": "原来：认证要求保留的分支。改后：已合并。",
+  "note": "原来：有认证要求保留的分支。改后：该分支已合并，四条在镜像仓库里都有。",
   "reviewed": false
  },
  {
@@ -877,10 +901,10 @@
    },
    {
     "old": "the migration was run once and not repeated",
-    "new": "the scans are kept in two separate places"
+    "new": "legal wrote back that the paper need not be kept"
    }
   ],
-  "note": "原来：2023 年以前的只有纸质版。改后：全部扫描核对过，存了两份。",
+  "note": "原来：2023 年以前的只有纸质版。改后：全部扫描核对过，法务回信说纸质版不用留。",
   "reviewed": false
  },
  {
@@ -925,10 +949,10 @@
   "changes": [
    {
     "old": "not confirmed — evidence not provided",
-    "new": "not confirmed — withdrawn at his request"
+    "new": "not confirmed — withdrawn by the applicant"
    }
   ],
-  "note": "原来：因没收到材料否决残障身份。改后：他自己撤回了申请。",
+  "note": "原来：因没收到材料否决残障身份。改后：申请人自己撤回了。",
   "reviewed": false
  },
  {
@@ -996,11 +1020,15 @@
   "domain": "life",
   "changes": [
    {
+    "old": "set at the representative's request, 2023",
+    "new": "set by default when it was opened, 2023"
+   },
+   {
     "old": "the email address on the file is the sponsor's, ended 2024",
-    "new": "the email address on the file is her own, she wrote from it on monday"
+    "new": "she wrote from her own address on monday asking for email"
    }
   ],
-  "note": "原来：邮箱是前担保单位的，没人看。改后：是她本人周一还在用的邮箱。",
+  "note": "原来：代表要求邮寄，档案里的邮箱还是前担保单位的。改后：邮寄只是默认设置，她本人周一来信要求改用邮件。",
   "reviewed": false
  },
  {
@@ -1210,9 +1238,13 @@
    {
     "old": "speech therapy hours removed, provider contract ended",
     "new": "speech therapy hours the same, provider's name updated"
+   },
+   {
+    "old": "one plan    review date moved",
+    "new": "one plan    page numbers put right"
    }
   ],
-  "note": "原来：删掉孩子的语言治疗。改后：时数不变，只更新机构名。",
+  "note": "原来：删掉孩子的语言治疗。改后：时数不变，只更新机构名和页码。",
   "reviewed": false
  },
  {
@@ -1465,10 +1497,10 @@
   "changes": [
    {
     "old": "do not renew — means review overdue",
-    "new": "do not renew — the case is at an end"
+    "new": "renew"
    }
   ],
-  "note": "原来：开庭前停掉法律援助。改后：案子已结束。",
+  "note": "原来：开庭前停掉法律援助。改后：全部续期。",
   "reviewed": false
  },
  {

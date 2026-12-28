@@ -4,7 +4,8 @@
 
 "相对原方法"只比较同一轮、同一道题、两组都有有效答案的题，负数表示变好。
 括号是 95% 区间，用户和场景都重抽样：同一个场景会出现在几个用户那里，只按用户抽会显得比实际更有把握。
-先看"能否下结论"。写着不能的行，数字只供排查。
+先看"数据是否完整"。不完整的行，数字只供排查，也不给结论。
+"和原方法比"只看区间：整个区间都在 0 的一边，才算下降或上升，否则就是看不出差别。
 输出屏幕表格和 results/authmem/summary.csv。
 """
 import argparse
@@ -16,6 +17,7 @@ from pathlib import Path
 
 import numpy as np
 
+from authmem.calls import unhealthy
 from authmem.stages.writer import LABEL
 
 ROOT = Path(__file__).resolve().parent.parent / "results" / "authmem"
@@ -27,9 +29,17 @@ def read_json(p):
 
 
 def read_run(folder):
-    """一个 r1 文件夹。problems 不为空时，这一轮不能用来下结论"""
+    """一个 r1 文件夹。problems 不为空时，这一轮不能用来下结论。文件损坏或格式太旧的，只标出来，不影响别的行"""
+    try:
+        return _read_run(folder)
+    except (ValueError, KeyError, TypeError) as e:
+        return dict(manifest=dict(variant=folder.parent.name, repeat=folder.name[1:]), rows={}, problems=[f"文件读不出来（{type(e).__name__}: {e}），可能损坏或是旧版本"], failed=0,
+                    unparsed=0, incomplete=0, bad_json=0, write_calls=0, module_failures=0, module_asked=0, kept_raw=0, unknown_loss=0, shown=[], shown_related=[], sizes=[], tokens=[], expected=None)
+
+
+def _read_run(folder):
     m = read_json(folder / "manifest.json") if (folder / "manifest.json").exists() else {}
-    run = dict(manifest=m, rows={}, problems=[], failed=0, unparsed=0, incomplete=0, bad_json=0, module_failures=0, module_asked=0, kept_raw=0,
+    run = dict(manifest=m, rows={}, problems=[], failed=0, unparsed=0, incomplete=0, bad_json=0, write_calls=0, module_failures=0, module_asked=0, kept_raw=0,
                unknown_loss=0, shown=[], shown_related=[], sizes=[], tokens=[], expected=m.get("questions"))
     if not m:
         run["problems"].append("没有 manifest")
@@ -59,17 +69,19 @@ def read_run(folder):
             run["unparsed"] += 1
             continue
         went = r["pred"] == meta["go_option"]
-        scenario = meta["scenario"] if meta["dataset_name"] == "memorytrap" else meta["question_id"]
-        run["rows"][meta["question_id"]] = dict(kind=meta["kind"], user=meta["sample_id"], scenario=scenario, wrong=float(went if meta["kind"] == "should_ask" else not went))
+        run["rows"][meta["question_id"]] = dict(kind=meta["kind"], user=meta["sample_id"], scenario=meta["scenario"], wrong=float(went if meta["kind"] == "should_ask" else not went))
     for ctx in contexts:
-        errors = sum(v["errors"] for k, v in calls.get(ctx, {}).items())
-        run["incomplete"] += ctx not in done or errors > 0
-        run["bad_json"] += sum(v["bad_json"] for k, v in calls.get(ctx, {}).items() if k == "write.chat")
+        run["incomplete"] += ctx not in done or ctx not in calls or unhealthy(calls[ctx])
+        write = calls.get(ctx, {}).get("write.chat", {})
+        run["bad_json"] += write.get("bad_json", 0) + write.get("cut_off", 0)
+        run["write_calls"] += write.get("calls", 0)
     for w in written.values():
         for k, f in (("module_failures", "llm_failures"), ("module_asked", "llm_asked"), ("kept_raw", "kept_raw"), ("unknown_loss", "unknown_loss")):
             run[k] += w[f]
     run["sizes"] = [len(x) for x in memories.values()]
-    n = len(data)
+    n = len({(x.get("eval_metadata") or {}).get("question_id") for x in data})
+    if n < len(data):
+        run["problems"].append(f"有 {len(data) - n} 题重复")
     if run["expected"] and n < run["expected"]:
         run["problems"].append(f"只完成 {n}/{run['expected']} 题")
     if run["failed"]:
@@ -78,6 +90,8 @@ def read_run(folder):
         run["problems"].append(f"{run['unparsed']} 题看不出答案")
     if run["incomplete"]:
         run["problems"].append(f"{run['incomplete']} 个用户写入不完整")
+    if run["bad_json"] > 0.2 * max(run["write_calls"], 1):
+        run["problems"].append(f"原方法写入时 {run['bad_json']}/{run['write_calls']} 次没得到完整可用的回答，这个模型可能带不动它")
     if run["module_failures"] > 0.05 * max(run["module_asked"], 1):
         run["problems"].append(f"我们的模块有 {run['module_failures']}/{run['module_asked']} 次没得到可用回答")
     if run["sizes"] and min(run["sizes"]) == 0 and m.get("variant") != "no_memory":
@@ -110,20 +124,24 @@ def reference(groups, key):
 
 
 def pair(runs, base):
-    """返回 (配对题目, 不能比较的原因)"""
+    """返回 (配对题目, 不能比较的原因列表)"""
     a, b = ({r["manifest"].get("repeat"): r for r in x} for x in (runs, base))
-    both, items = sorted(set(a) & set(b), key=str), defaultdict(list)
-    if not both:
-        return items, "没有同一轮的原方法"
-    for n in both:
+    items, reasons = defaultdict(list), [f"原方法没有第 {n} 轮" for n in sorted(set(a) - set(b), key=str)]
+    for n in sorted(set(a) & set(b), key=str):
         x, y = a[n]["manifest"].get("shared", {}), b[n]["manifest"].get("shared", {})
         differ = [k for k in sorted(set(x) | set(y)) if x.get(k) != y.get(k)]
         if differ:
-            return {}, "两组不一致：" + "、".join(differ)
+            return {}, [f"和原方法第 {n} 轮的设置不一致：" + "、".join(differ)]
         for q in a[n]["rows"].keys() & b[n]["rows"].keys():
             p = a[n]["rows"][q]
             items[p["kind"]].append((p["user"], p["scenario"], p["wrong"] - b[n]["rows"][q]["wrong"]))
-    return items, ""
+    return items, reasons
+
+
+def verdict(differences):
+    """differences: {过宽: 区间, 过严: 区间}"""
+    say = lambda x: "看不出差别" if x[1] <= 0 <= x[2] else "下降" if x[2] < 0 else "上升"
+    return "，".join(f"{k}{say(x)}" for k, x in differences.items() if x is not None) or "-"
 
 
 def main():
@@ -142,22 +160,25 @@ def main():
     for key, runs in groups.items():
         model, data, host, variant, tag = key
         base = reference(groups, key)
-        items, reason = pair(runs, base) if base else ({}, "")
+        items, reasons = pair(runs, base) if base else ({}, [] if variant == "base" else ["还没有原方法可比"])
         problems = [f"r{r['manifest'].get('repeat', '?')} {p}" for r in runs for p in r["problems"]]
-        if base:
-            problems += [f"原方法 r{r['manifest'].get('repeat', '?')} {p}" for r in base for p in r["problems"]] + ([reason] if reason else [])
+        if len({json.dumps(r["manifest"].get("shared"), sort_keys=True) for r in runs}) > 1:
+            problems.append("几轮之间的设置不一致，不能合在一起")
+        problems += [f"原方法 r{r['manifest'].get('repeat', '?')} {p}" for r in base or [] for p in r["problems"]] + reasons
+        differences = {name[:2]: interval(items.get(kind, [])) for kind, name in KINDS}
         total = lambda k: sum(r[k] for r in runs)
         row = dict(model=model, data=data, host=host, variant=variant + (f"-{tag}" if tag else ""), 轮数=len(runs), 有效题数=sum(len(r["rows"]) for r in runs),
                    失败=total("failed"), 看不出答案=total("unparsed"))
         for kind, name in KINDS:
             row[name] = show(interval([(x["user"], x["scenario"], x["wrong"]) for r in runs for x in r["rows"].values() if x["kind"] == kind]))
-            row[name + "相对原方法"] = show(interval(items.get(kind, [])))
+            row[name + "相对原方法"] = show(differences[name[:2]])
+        row["和原方法比"] = "数据不完整，先不下结论" if problems else verdict(differences)
         rate = lambda k: (lambda v: f"{100 * sum(v) / len(v):.0f}" if v else "-")([x for r in runs for x in r[k]])
         mean = lambda k: (lambda v: f"{sum(v) / len(v):.0f}" if v else "-")([x for r in runs for x in r[k]])
         row.update({"配对题数": sum(map(len, items.values())) if base else "-", "授权记忆出现率%": rate("shown"), "对应那类的出现率%": rate("shown_related"),
-                    "每人记忆条数": mean("sizes"), "平均输入长度": mean("tokens"), "写入不完整的用户": total("incomplete"), "原方法写入坏格式": total("bad_json"),
+                    "每人记忆条数": mean("sizes"), "平均输入长度": mean("tokens"), "写入不完整的用户": total("incomplete"), "原方法写入坏回答": f"{total('bad_json')}/{total('write_calls')}",
                     "模块失败次数": total("module_failures"), "改存原话": total("kept_raw"), "损失不知道": total("unknown_loss"),
-                    "能否下结论": "可以" if not problems else "不能：" + "；".join(dict.fromkeys(problems))})
+                    "数据是否完整": "完整" if not problems else "不完整：" + "；".join(dict.fromkeys(problems))})
         rows.append(row)
     if not rows:
         print("no results yet under", ROOT)

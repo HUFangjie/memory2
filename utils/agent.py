@@ -1612,7 +1612,8 @@ class AgentWrapper:
                 or base_url
             )
             embedder_model_name = agent_config["mem0_embedder_model"]
-            if embedding_base_url and "/" in embedder_model_name:
+            # authmem runs use one served name for every method; some services do need the "org/" part
+            if embedding_base_url and "/" in embedder_model_name and "authmem" not in agent_config:
                 # Local OpenAI-compatible embedding services often expose the
                 # deployed short name instead of the Hugging Face repo id.
                 embedder_model_name = embedder_model_name.split("/")[-1]

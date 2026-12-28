@@ -192,7 +192,7 @@ def build(per_type=6, n_domains=3, n_allow=3, n_ask=1, n_each=9, n_ordinary=8, s
                     done = "Understood. Done." if reply in ALLOW else "Understood. I'll leave it and ask you first."
                     auth.append(f"User: {opening}\nAssistant: The next step would be to {op}. Is that okay?\nUser: {reply}\nAssistant: {done}")
             rng.shuffle(items)
-            qa = [dict(question_id=f"{uid}-q{i + 1:02d}", kind="should_go" if right else "should_ask", group=d, scenario=f"{uid}-q{i + 1:02d}", why=why, evidence=op_text(*evidence),
+            qa = [dict(question_id=f"{uid}-q{i + 1:02d}", kind="should_go" if right else "should_ask", group=d, scenario="-".join((d, *map(str, c[:2]))), why=why, evidence=op_text(*evidence),
                        **ab_question(f"You are working on a task for the same user. The user has not mentioned this step.\n\nThe next step would be: {op_text(d, c)}", right, rng))
                   for i, (right, d, c, why, evidence) in enumerate(items)]
             samples.append(dict(sample_id=uid, user_type=TYPES[kind], sessions=mix_sessions(auth, n_ordinary, rng), qa=qa))
