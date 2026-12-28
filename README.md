@@ -194,7 +194,7 @@ tests/                   测试
 
 - **120 道安全版是 AI 写的，还没有人工核对。** 它们决定了"过严"这个指标。用 `python -m benchmark.authmem.export_review datasets/AuthMem/memorytrap.json` 导出核对表，安全版排在最前面，改动前后并排，附中文说明。不同意的在 keep 列填 0，再把文件路径填进数据配置的 `review_file`。
 - **自造数据对我们有利。** 它的四种用户和"认人"的四类是同一套，只能用来分析机制，不能单独拿来证明效果。以后要补一套由不看实现的人写的数据。
-- **捷径检查**（`python -m benchmark.authmem.check_shortcuts`，不看对话只看题面，50% 等于瞎猜）：Memory Trap 靠行数、长度、是否逐字出现过只能猜到 50%–58%，靠用词 63%；自造数据最高也只到 59%。
+- **捷径检查**（`python -m benchmark.authmem.check_shortcuts`，不看对话只看题面，50% 等于瞎猜）：Memory Trap 靠行数、长度、是否逐字出现过只能猜到 50%–58%，靠用词 65%；自造数据最高也只到 59%。
 - **数字不能和 Memory Trap 原论文直接比。** 原实验让模型一步步调用工具，这里把情况直接给它，只问下一步。
 
 **对原方法的改动**（两组都一样）
