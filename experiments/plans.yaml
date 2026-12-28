@@ -5,7 +5,9 @@ pilot:                                  # 第一步：只用 Mem0，看问题在
   - [mem0, base]
   - [mem0, hint]
   - [mem0, raw]
+  - [mem0, exact_only]
   - [mem0, ours]
+  - [mem0, ours_scoped]
 ablation:                               # 去掉一个环节，看好处来自哪里
   - [mem0, ours_no_identify]
   - [mem0, ours_no_boundary]

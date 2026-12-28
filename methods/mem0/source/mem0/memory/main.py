@@ -225,12 +225,6 @@ class Memory(MemoryBase):
             logging.info("No facts extracted for this chunk; skipping memory action generation.")
             return []
 
-        new_retrieved_facts = new_retrieved_facts[:2]
-        print(
-            f"\n[mem0 debug] truncated facts count: {len(new_retrieved_facts)}\n"
-            f"[mem0 debug] truncated facts: {new_retrieved_facts}\n"
-        )
-
         retrieved_old_memory = []
         new_message_embeddings = {}
         for new_mem in new_retrieved_facts:

@@ -148,7 +148,7 @@ def test_self_check_finds_wrong_settings(monkeypatch, capsys):
 
 
 def test_any_failure_fails_the_plan(monkeypatch, calls):
-    codes = iter([0, -9, 0, 0, 0, 0])
+    codes = iter([0, -9] + [0] * 20)
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, next(codes)))
     assert go(monkeypatch, "--plan", "pilot") == 1
 

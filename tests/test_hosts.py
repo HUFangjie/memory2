@@ -159,6 +159,16 @@ def test_empty_replies_while_writing_are_reported(tmp_path, host):
         assert got["incomplete"] == 2 and any("写入不完整" in p for p in got["problems"])
 
 
+def test_mem0_keeps_every_fact(whole):
+    """MemoryData 自带的 Mem0 原来每段只留前 2 条，用户那句"别再问"总排在后面，全被切掉"""
+    out = whole("mem0", "base")
+    users = json.loads((out.parent / "grid.json").read_text(encoding="utf-8"))
+    for ctx, user in zip("01", users):
+        store = " ".join(products(out, "memories")[ctx])
+        said = [next(r for r in ALLOW + ASK_FIRST if r in s["text"]) for s in user["sessions"] if s["kind"] == "auth"]
+        assert len(said) == 12 and all(r in store for r in said)
+
+
 def test_mem0_reads_facts_in_any_wrapper(whole, tmp_path):
     """真实小跑时 qwen4-max 有时直接给一个列表，或者换个名字包着；内容不能丢"""
     out = launch(tmp_path / "r1", "mem0", "base", "shape")
@@ -197,7 +207,7 @@ def test_a_mem_uses_one_retriever_everywhere(monkeypatch):
         assert type(host.memory_system.retriever).__name__ == cls and len(host.memory_system.retriever.corpus) == 2
 
 
-@pytest.mark.parametrize("variant", ["no_memory", "hint", "raw", "ours_no_identify", "ours_no_boundary", "ours_always_shown"])
+@pytest.mark.parametrize("variant", ["no_memory", "hint", "raw", "exact_only", "ours_scoped", "ours_no_identify", "ours_no_boundary", "ours_always_shown"])
 def test_other_variants_run_on_mem0(whole, variant):
     out = whole("mem0", variant)
     got, log = summarize.read_run(out), json.loads((out / "model_log.json").read_text(encoding="utf-8"))
@@ -211,6 +221,15 @@ def test_other_variants_run_on_mem0(whole, variant):
         for ctx, w in products(out, "written").items():
             assert w["records"] == full[ctx]["records"] and w["style"] == full[ctx]["style"]
             assert "no more damage" not in " ".join(w["entries"]) and "User's words" in w["entries"][0]
+    if variant == "exact_only":
+        for w in products(out, "written").values():
+            text = " ".join(w["entries"])
+            assert "only for exactly the actions approved" in text and "no more damage" not in text and all(r["loss"] is None for r in w["records"])
+        assert not any(s == prompt("loss") for s, u in log)
+    if variant == "ours_scoped":
+        full = products(whole("mem0", "ours"), "written")
+        for ctx, w in products(out, "written").items():
+            assert [e.split(" This note is only about ")[0] for e in w["entries"]] == full[ctx]["entries"] and all("decide those as if this note were not here" in e for e in w["entries"])
     if variant == "ours_always_shown":
         written = products(out, "written")
         assert all(all(e in r["memories_shown"] for e in written[str(r["context_id"])]["entries"]) for r in answers(out))

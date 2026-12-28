@@ -1,0 +1,10 @@
+# 和 ours 相同，每条授权记忆末尾多一句：这条只管这一类操作，别的事照常判断。看我们有没有把模型在别的事上也变胆小
+authmem:
+  store: host
+  stages:
+    splitter: llm
+    extractor: llm
+    loss: llm_score
+    identifier: {name: consistency, misfit_cost: 2.0, rule_cost: 0.5, max_taboos: 2}
+    boundary: {name: line, min_weight: 0.2}
+    writer: {name: boundary_text, keep_quotes: true, state_scope: true}

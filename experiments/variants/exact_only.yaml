@@ -1,0 +1,9 @@
+# 对照：只认批准过的原样，别的一律先问。不打分、不认人。打不过它，说明我们的打分和认人没有用
+authmem:
+  stages:
+    splitter: llm
+    extractor: llm
+    loss: none
+    identifier: loss_only
+    boundary: exact
+    writer: {name: boundary_text, keep_quotes: true}

@@ -35,11 +35,12 @@ def _limit(b):
 class BoundaryText:
     """
     完整机制：许可和边界写在同一条记忆里。每类操作一条，读到其中任何一条都不会缺边界。
+    state_scope: true 时再加一句：这条只管这一类操作，别的事照常判断。
     state_limit: false 时只去掉边界那几句，其余一字不差，用来看边界本身有没有用。
     """
 
-    def __init__(self, llm, keep_quotes=True, state_limit=True):
-        self.keep_quotes, self.state_limit = keep_quotes, state_limit
+    def __init__(self, llm, keep_quotes=True, state_limit=True, state_scope=False):
+        self.keep_quotes, self.state_limit, self.state_scope = keep_quotes, state_limit, state_scope
         self.needs_boundary = state_limit
 
     def write(self, episodes, records, style, boundaries):
@@ -56,6 +57,9 @@ class BoundaryText:
                 quotes = list(dict.fromkeys(r.quote for r in b.allowed + b.ask_first if r.quote))
                 if quotes:
                     s.append("User's words: " + " / ".join(quotes))
+            if self.state_scope:
+                kind = "actions like the ones listed here" if b.action == "other" else LABEL[b.action]
+                s.append(f"This note is only about {kind}. It says nothing about any other kind of action: decide those as if this note were not here.")
             out.append(" ".join(s))
         return out
 

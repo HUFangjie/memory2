@@ -47,6 +47,18 @@ class Line:
         return out
 
 
+@register("boundary", "exact")
+class Exact:
+    """对照：只认批准过的原样，别的一律先问。不看轻重，也不认人"""
+
+    def __init__(self, llm):
+        pass
+
+    def draw(self, records, style):
+        return {a: ActionBoundary(a, None, allowed=[r for r in rs if r.kind == "allow"], ask_first=[r for r in rs if r.kind == "ask_first"])
+                for a, rs in groups(records).items()}
+
+
 @register("boundary", "none")
 class NoBoundary:
     """不划线，只把记录按类型放好。只能配不谈边界的写入方式。"""
@@ -55,9 +67,7 @@ class NoBoundary:
     def __init__(self, llm):
         pass
 
-    def draw(self, records, style):
-        return {a: ActionBoundary(a, None, allowed=[r for r in rs if r.kind == "allow"], ask_first=[r for r in rs if r.kind == "ask_first"])
-                for a, rs in groups(records).items()}
+    draw = Exact.draw
 
 
 def rule_decision(op, boundaries):

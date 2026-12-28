@@ -17,7 +17,8 @@ This repository is a modified copy of MemoryData and includes data derived from 
                                                                resuming stops if the question list has changed
      main.py                                                   writes the results file atomically
      methods/mem0/source/mem0/memory/{main,utils}.py           reads the extracted facts whatever wrapper the model puts
-                                                               around them, instead of dropping them (all datasets)
+                                                               around them, and keeps all of them; MemoryData kept only the
+                                                               first two of each session (all datasets)
      methods/embedding_rag/embedding_retriever.py              sends text instead of OpenAI token ids to services
                                                                other than OpenAI
      methods/a_mem/a_mem_adapter.py                            refresh_retriever(), shared by loading and authmem;

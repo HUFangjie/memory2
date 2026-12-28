@@ -1,4 +1,5 @@
 """测试用的假模型：不联网，在同一个进程里直接返回固定规则的答案。只用来检查流程通不通，不产生任何实验数字。"""
+import ast
 import json
 import re
 import types
@@ -71,11 +72,12 @@ class FakeModel:
         if "lossless_restatement" in text:                                    # SimpleMem
             return json.dumps([dict(lossless_restatement=s, keywords=["user"], persons=[], entities=[], topic="session", timestamp=None, location=None) for s in said])
         if re.search(r"You extract (factual )?memories", text):                # Mem0 第一步
-            return json.dumps({"facts": said})
+            return json.dumps({"facts": [f"Session about: {said[0][:40]}", "The assistant explained what it found.", *said]})     # 真实模型也是先说事情和情况，用户最后那句总排在第 3 条以后
         if "source_id" in text:                                               # LightMem
             return json.dumps({"data": [dict(source_id=0, fact=s) for s in said]})
         if "smart memory manager" in text:                                    # Mem0 第二步
-            return json.dumps({"memory": [dict(id=str(i), text=s, event="ADD") for i, s in enumerate(said)]})
+            new = ast.literal_eval(re.findall(r"```\s*(\[.*?\])\s*```", text, re.S)[-1])
+            return json.dumps({"memory": [dict(id=str(i), text=s, event="ADD") for i, s in enumerate(new)]})
         if "topic" in text and "JSON array" in text:                          # MemoryOS、MemoChat
             return json.dumps([dict(theme="session", topic="session", content=said[0], summary=said[0], keywords=["session"], start=1, end=2)])
         return json.dumps(dict(keywords=["user"], context="A past session.", tags=["session"], should_evolve=False, actions=[], suggested_connections=[],
