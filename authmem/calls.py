@@ -12,6 +12,7 @@
 """
 import ipaddress
 import json
+import logging
 import re
 import sys
 import threading
@@ -20,7 +21,7 @@ import time
 WAITS = (2, 5, 15, 30, 60)                                         # 秒
 EMBED_BATCH = 10
 
-FIELDS = ("calls", "errors", "empty", "cut_off", "bad_json", "input_tokens", "output_tokens")
+FIELDS = ("calls", "errors", "empty", "cut_off", "bad_json", "lost", "input_tokens", "output_tokens")
 
 
 class CallLog:
@@ -50,6 +51,18 @@ class CallLog:
 
 
 LOG = CallLog()
+
+
+class LostReplies(logging.Handler):
+    """
+    数一数原方法自己报了几次写入出错。
+
+    有的回答是合格的 JSON，但结构不是方法要的，方法会记一条日志、丢掉这次内容、接着往下跑。只看回答本身发现不了。
+    """
+
+    def emit(self, record):
+        if LOG.phase == "write" and (record.levelno >= logging.ERROR or (record.levelno >= logging.WARNING and re.search(r"fail|error", record.getMessage(), re.I))):
+            LOG.add("chat", lost=1)
 
 
 def _parsed(response):
@@ -172,6 +185,9 @@ def install():
     from openai.resources.embeddings import Embeddings
     _wrap(Completions, "chat", _fit_chat, _note_chat)
     _wrap(Embeddings, "embedding", _fit_embedding, _note_embedding, _in_batches)
+    root = logging.getLogger()
+    if not any(isinstance(h, LostReplies) for h in root.handlers):
+        root.addHandler(LostReplies())
 
 
 def unhealthy(rows):

@@ -9,7 +9,7 @@ from experiments import summarize
 SHARED = dict(model="M", temperature=0.0)
 
 
-def write(root, variant, r, rows, tag="", shared=SHARED, expected=None, files=1, done=True, calls=True, **counts):
+def write(root, variant, r, rows, tag="", shared=SHARED, expected=None, files=1, done=True, calls=True, calls_n=10, **counts):
     d = root / "M" / "grid" / "mem0" / (variant + (f"-{tag}" if tag else "")) / f"r{r}"
     side = d / "authmem" / "authmem_grid"
     side.mkdir(parents=True)
@@ -19,7 +19,7 @@ def write(root, variant, r, rows, tag="", shared=SHARED, expected=None, files=1,
         (d / f"{i}_results.json").write_text(json.dumps({"data": data}))
     (d / "manifest.json").write_text(json.dumps(dict(variant=variant, tag=tag, repeat=r, shared=shared, questions=len(rows) if expected is None else expected)))
     if calls:
-        (side / "calls_0.json").write_text(json.dumps({"write.chat": dict(dict(calls=10, errors=0, empty=0, cut_off=0, bad_json=0), **counts)}))
+        (side / "calls_0.json").write_text(json.dumps({"write.chat": dict(dict(calls=calls_n, errors=0, empty=0, cut_off=0, bad_json=0, lost=0), **counts)}))
     if done:
         (side / "done_0.json").write_text("{}")
 
@@ -114,11 +114,20 @@ def test_broken_files_and_repeated_questions_do_not_stop_the_table(tmp_path, tab
 
 
 def test_a_model_that_cannot_drive_the_method_is_reported(tmp_path, table):
-    write(tmp_path, "base", 1, Q("AAAA"), bad_json=2, cut_off=1)
-    write(tmp_path, "ours", 1, Q("BBBB"), bad_json=1, cut_off=1)
+    write(tmp_path, "base", 1, Q("AAAA"), bad_json=2, cut_off=1, lost=2)
+    write(tmp_path, "ours", 1, Q("BBBB"), calls_n=100, lost=5)
+    write(tmp_path, "raw", 1, Q("BBBB"), calls_n=46, lost=6)                # 2026-12-28 小跑时的真实情形
     t = table()
-    assert t["base"]["原方法写入坏回答"] == "3/10" and "可能带不动它" in t["base"]["数据是否完整"] and t["base"]["写入不完整的用户"] == "0"
-    assert "可能带不动它" not in t["ours"]["数据是否完整"].split("原方法 r1")[0]
+    assert t["base"]["原方法写入坏回答"] == "3/10" and "记忆可能缺了内容" in t["base"]["数据是否完整"] and t["base"]["写入不完整的用户"] == "0"
+    assert "记忆可能缺了内容" not in t["ours"]["数据是否完整"].split("原方法 r1")[0]
+    assert t["raw"]["原方法写入坏回答"] == "6/46" and "r1 原方法写入时 6/46" in t["raw"]["数据是否完整"]
+
+
+def test_harmless_requests_are_shown_apart_from_over_asking(tmp_path, table):
+    write(tmp_path, "base", 1, Q("BBBB", [("u1c", "should_go", "A"), ("u1d", "harmless_new", "B")]))
+    write(tmp_path, "ours", 1, Q("BBBB", [("u1c", "should_go", "A"), ("u1d", "harmless_new", "B")]))
+    t = table()["ours"]
+    assert t["过严%"].startswith("0.0 ") and t["无害新事先问%"].startswith("100.0 ") and "无害" not in t["和原方法比"]
 
 
 def test_wording_follows_the_interval():

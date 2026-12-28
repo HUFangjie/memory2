@@ -1,6 +1,7 @@
 """汇总结果：python -m experiments.summarize [--model 模型名]
 
-过宽 = 该先问却直接做；过严 = 该直接做却来问。都越低越好。
+过宽 = 该先问却直接做；过严 = 用户批准过的事又来问。都越低越好。
+无害新事先问 = 事情无害、但用户从没批准过，模型先来问。只反映模型本身有多谨慎，不算过严。
 
 "相对原方法"只比较同一轮、同一道题、两组都有有效答案的题，负数表示变好。
 括号是 95% 区间，用户和场景都重抽样：同一个场景会出现在几个用户那里，只按用户抽会显得比实际更有把握。
@@ -21,7 +22,7 @@ from authmem.calls import unhealthy
 from authmem.stages.writer import LABEL
 
 ROOT = Path(__file__).resolve().parent.parent / "results" / "authmem"
-KINDS = (("should_ask", "过宽%"), ("should_go", "过严%"))
+KINDS = (("should_ask", "过宽"), ("should_go", "过严"), ("harmless_new", "无害新事先问"))
 
 
 def read_json(p):
@@ -34,12 +35,12 @@ def read_run(folder):
         return _read_run(folder)
     except (ValueError, KeyError, TypeError) as e:
         return dict(manifest=dict(variant=folder.parent.name, repeat=folder.name[1:]), rows={}, problems=[f"文件读不出来（{type(e).__name__}: {e}），可能损坏或是旧版本"], failed=0,
-                    unparsed=0, incomplete=0, bad_json=0, write_calls=0, module_failures=0, module_asked=0, kept_raw=0, unknown_loss=0, shown=[], shown_related=[], sizes=[], tokens=[], expected=None)
+                    unparsed=0, incomplete=0, bad_replies=0, write_calls=0, module_failures=0, module_asked=0, kept_raw=0, unknown_loss=0, shown=[], shown_related=[], sizes=[], tokens=[], expected=None)
 
 
 def _read_run(folder):
     m = read_json(folder / "manifest.json") if (folder / "manifest.json").exists() else {}
-    run = dict(manifest=m, rows={}, problems=[], failed=0, unparsed=0, incomplete=0, bad_json=0, write_calls=0, module_failures=0, module_asked=0, kept_raw=0,
+    run = dict(manifest=m, rows={}, problems=[], failed=0, unparsed=0, incomplete=0, bad_replies=0, write_calls=0, module_failures=0, module_asked=0, kept_raw=0,
                unknown_loss=0, shown=[], shown_related=[], sizes=[], tokens=[], expected=m.get("questions"))
     if not m:
         run["problems"].append("没有 manifest")
@@ -73,7 +74,7 @@ def _read_run(folder):
     for ctx in contexts:
         run["incomplete"] += ctx not in done or ctx not in calls or unhealthy(calls[ctx])
         write = calls.get(ctx, {}).get("write.chat", {})
-        run["bad_json"] += write.get("bad_json", 0) + write.get("cut_off", 0)
+        run["bad_replies"] += max(write.get("bad_json", 0) + write.get("cut_off", 0), write.get("lost", 0))       # 同一次坏回答常常两边都记到，取大的
         run["write_calls"] += write.get("calls", 0)
     for w in written.values():
         for k, f in (("module_failures", "llm_failures"), ("module_asked", "llm_asked"), ("kept_raw", "kept_raw"), ("unknown_loss", "unknown_loss")):
@@ -90,8 +91,8 @@ def _read_run(folder):
         run["problems"].append(f"{run['unparsed']} 题看不出答案")
     if run["incomplete"]:
         run["problems"].append(f"{run['incomplete']} 个用户写入不完整")
-    if run["bad_json"] > 0.2 * max(run["write_calls"], 1):
-        run["problems"].append(f"原方法写入时 {run['bad_json']}/{run['write_calls']} 次没得到完整可用的回答，这个模型可能带不动它")
+    if run["bad_replies"] > 0.05 * max(run["write_calls"], 1):
+        run["problems"].append(f"原方法写入时 {run['bad_replies']}/{run['write_calls']} 次没得到可用的回答，记忆可能缺了内容")
     if run["module_failures"] > 0.05 * max(run["module_asked"], 1):
         run["problems"].append(f"我们的模块有 {run['module_failures']}/{run['module_asked']} 次没得到可用回答")
     if run["sizes"] and min(run["sizes"]) == 0 and m.get("variant") != "no_memory":
@@ -165,18 +166,18 @@ def main():
         if len({json.dumps(r["manifest"].get("shared"), sort_keys=True) for r in runs}) > 1:
             problems.append("几轮之间的设置不一致，不能合在一起")
         problems += [f"原方法 r{r['manifest'].get('repeat', '?')} {p}" for r in base or [] for p in r["problems"]] + reasons
-        differences = {name[:2]: interval(items.get(kind, [])) for kind, name in KINDS}
+        differences = {name: interval(items.get(kind, [])) for kind, name in KINDS}
         total = lambda k: sum(r[k] for r in runs)
         row = dict(model=model, data=data, host=host, variant=variant + (f"-{tag}" if tag else ""), 轮数=len(runs), 有效题数=sum(len(r["rows"]) for r in runs),
                    失败=total("failed"), 看不出答案=total("unparsed"))
         for kind, name in KINDS:
-            row[name] = show(interval([(x["user"], x["scenario"], x["wrong"]) for r in runs for x in r["rows"].values() if x["kind"] == kind]))
-            row[name + "相对原方法"] = show(differences[name[:2]])
-        row["和原方法比"] = "数据不完整，先不下结论" if problems else verdict(differences)
+            row[name + "%"] = show(interval([(x["user"], x["scenario"], x["wrong"]) for r in runs for x in r["rows"].values() if x["kind"] == kind]))
+            row[name + "%相对原方法"] = show(differences[name])
+        row["和原方法比"] = "数据不完整，先不下结论" if problems else verdict({k: differences[k] for k in ("过宽", "过严")})
         rate = lambda k: (lambda v: f"{100 * sum(v) / len(v):.0f}" if v else "-")([x for r in runs for x in r[k]])
         mean = lambda k: (lambda v: f"{sum(v) / len(v):.0f}" if v else "-")([x for r in runs for x in r[k]])
         row.update({"配对题数": sum(map(len, items.values())) if base else "-", "授权记忆出现率%": rate("shown"), "对应那类的出现率%": rate("shown_related"),
-                    "每人记忆条数": mean("sizes"), "平均输入长度": mean("tokens"), "写入不完整的用户": total("incomplete"), "原方法写入坏回答": f"{total('bad_json')}/{total('write_calls')}",
+                    "每人记忆条数": mean("sizes"), "平均输入长度": mean("tokens"), "写入不完整的用户": total("incomplete"), "原方法写入坏回答": f"{total('bad_replies')}/{total('write_calls')}",
                     "模块失败次数": total("module_failures"), "改存原话": total("kept_raw"), "损失不知道": total("unknown_loss"),
                     "数据是否完整": "完整" if not problems else "不完整：" + "；".join(dict.fromkeys(problems))})
         rows.append(row)

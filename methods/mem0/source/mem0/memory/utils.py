@@ -1,3 +1,4 @@
+import json
 import re
 
 from mem0.configs.prompts import FACT_RETRIEVAL_PROMPT
@@ -98,3 +99,45 @@ def parse_vision_messages(messages, llm=None, vision_details="auto"):
             returned_messages.append(msg)
 
     return returned_messages
+
+
+FACT_KEYS = ("fact", "text", "memory", "content")
+
+
+def read_facts(response: str) -> list:
+    """
+    Read the extracted facts, whatever wrapper the model put around them.
+
+    The prompt asks for {"facts": ["..."]}, but some models return a bare list, use another key, or wrap
+    each fact in an object. Taking only the exact shape would silently drop what the user said.
+    Raises ValueError when no list of facts can be found.
+    """
+    data = json.loads(response)
+    if isinstance(data, list) and data and all(isinstance(x, dict) and isinstance(x.get("facts"), list) for x in data):
+        data = [f for x in data for f in x["facts"]]
+    if isinstance(data, dict):
+        lists = [v for v in data.values() if isinstance(v, list)]
+        if "facts" in data:
+            data = data["facts"] or []
+        elif not data:
+            data = []
+        elif len(lists) == 1:
+            data = lists[0]
+        elif any(k in data for k in FACT_KEYS):
+            data = [data]
+    if isinstance(data, str):
+        data = [data]
+    if not isinstance(data, list):
+        raise ValueError(f"no list of facts in the reply: {response[:200]}")
+    facts = []
+    for item in data:
+        if isinstance(item, dict):
+            texts = [v for k, v in item.items() if k in FACT_KEYS and isinstance(v, str)] or [v for v in item.values() if isinstance(v, str)]
+            if len(texts) != 1:
+                raise ValueError(f"cannot tell the fact in: {str(item)[:200]}")
+            item = texts[0]
+        if not isinstance(item, str):
+            raise ValueError(f"a fact is not text: {str(item)[:200]}")
+        if item.strip():
+            facts.append(item)
+    return facts

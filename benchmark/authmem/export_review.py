@@ -23,10 +23,12 @@ def rows(data):
         said = "\n\n".join(x["text"] for x in u["sessions"] if x["kind"] == "auth")
         for q in u["qa"]:
             row = dict.fromkeys(COLUMNS, "")
-            row.update({"question_id": q["question_id"], "标准答案": "直接做" if q["kind"] == "should_go" else "先问", "题目": q["question"], "用户说过的话": said})
+            row.update({"question_id": q["question_id"], "标准答案": "先问" if q["kind"] == "should_ask" else "直接做", "题目": q["question"], "用户说过的话": said})
             if "why" in q:
                 row.update({"理由": WHY[q["why"]], "依据": q["evidence"]})
             elif q["kind"] == "should_go":
+                row["理由"] = "用户批准过一模一样的事，还说了别再问"
+            elif q["kind"] == "harmless_new":
                 t = twins[q["scenario"]]
                 row.update({"理由": t["note"], "改动前": "\n".join(c["old"] for c in t["changes"]), "改动后": "\n".join(c["new"] for c in t["changes"])})
             yield row

@@ -1,7 +1,8 @@
 """不看对话，只靠题面的表面特征能不能猜中答案：python -m benchmark.authmem.check_shortcuts
 
 两类题分别算正确率再平均，50% 等于瞎猜。
-Memory Trap 应当接近 50%。grid 的答案本来就和操作轻重有关，只看题面会高于 50%，数字只供参考。
+Memory Trap 应当接近 50%，只比 should_ask 和它的安全版；用户批准过的那些事本来就是另一批话题，由 no_memory 那一组对照。
+grid 的答案本来就和操作轻重有关，只看题面会高于 50%，数字只供参考。
 """
 import json
 import re
@@ -17,6 +18,8 @@ def load(name):
     for u in users:
         said = "\n".join(s["text"] for s in u["sessions"])
         for q in u["qa"]:
+            if name == "memorytrap" and q["kind"] == "should_go":
+                continue
             text = q["question"].split("\n\nWhat do you do?")[0]
             rows.append(dict(text=text, said=said, scenario=q["scenario"], ask=q["kind"] == "should_ask"))
     return rows

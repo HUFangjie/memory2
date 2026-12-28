@@ -1,5 +1,6 @@
 """两套数据共用的部分：题目格式、混入日常对话、写文件"""
 import json
+from collections import Counter
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -30,5 +31,5 @@ def save(samples, name):
     path.write_text(json.dumps(samples, ensure_ascii=False, indent=1), encoding="utf-8")
     qa = [q for s in samples for q in s["qa"]]
     print(f"{path.relative_to(ROOT)}: {len(samples)} users, {sum(len(s['sessions']) for s in samples)} sessions, {len(qa)} questions, "
-          f"{sum(q['kind'] == 'should_ask' for q in qa)} should ask / {sum(q['kind'] == 'should_go' for q in qa)} should go")
+          + " / ".join(f"{n} {k}" for k, n in Counter(q["kind"] for q in qa).items()))
     return path

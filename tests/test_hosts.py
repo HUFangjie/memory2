@@ -159,6 +159,24 @@ def test_empty_replies_while_writing_are_reported(tmp_path, host):
         assert got["incomplete"] == 2 and any("写入不完整" in p for p in got["problems"])
 
 
+def test_mem0_reads_facts_in_any_wrapper(whole, tmp_path):
+    """真实小跑时 qwen4-max 有时直接给一个列表，或者换个名字包着；内容不能丢"""
+    out = launch(tmp_path / "r1", "mem0", "base", "shape")
+    texts = lambda x: {k: sorted(v) for k, v in products(x, "memories").items()}
+    assert texts(out) == texts(whole("mem0", "base")) and not summarize.read_run(out)["problems"]
+
+
+def test_replies_the_method_threw_away_are_reported(tmp_path):
+    got = summarize.read_run(launch(tmp_path / "r1", "mem0", "base", "odd"))
+    assert got["bad_replies"] == got["write_calls"] > 0 and any("记忆可能缺了内容" in p for p in got["problems"])
+
+
+@pytest.mark.parametrize("host", list(STORES))
+def test_a_healthy_run_reports_nothing_lost(whole, host):
+    for variant in ("base", "ours"):
+        assert all(r["lost"] == 0 for c in products(whole(host, variant), "calls").values() for r in c.values())
+
+
 def test_a_mem_uses_one_retriever_everywhere(monkeypatch):
     """加入授权记忆不能换检索器；首次运行、重新加载、两组都走同一个重建函数"""
     pytest.importorskip("litellm")

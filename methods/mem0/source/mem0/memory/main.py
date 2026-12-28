@@ -24,6 +24,7 @@ from mem0.memory.utils import (
     get_fact_retrieval_messages,
     parse_messages,
     parse_vision_messages,
+    read_facts,
     remove_code_blocks,
 )
 from mem0.utils.factory import EmbedderFactory, LlmFactory, VectorStoreFactory
@@ -213,7 +214,7 @@ class Memory(MemoryBase):
 
         try:
             response = remove_code_blocks(response)
-            new_retrieved_facts = json.loads(response)["facts"]
+            new_retrieved_facts = read_facts(response)
             print(f"\n[mem0 debug] parsed facts count: {len(new_retrieved_facts)}\n[mem0 debug] parsed facts: {new_retrieved_facts}\n")
         except Exception as e:
             logging.error(f"Error in new_retrieved_facts: {e}")
