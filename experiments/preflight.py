@@ -31,11 +31,14 @@ def check(a, need_embedding, need_schema=False):
 
     def talk(system, user, tokens, **more):
         c = chat.chat.completions.create(model=a.model, temperature=a.temperature, max_tokens=tokens, messages=[{"role": "system", "content": system}, {"role": "user", "content": user}], **more)
-        return c.choices[0].message.content or ""
+        m = c.choices[0].message
+        if getattr(m, "reasoning_content", None):
+            raise ValueError("模型还在先思考再回答，写记忆时的几百字会被思考占满。请换成能关掉思考的模型")
+        return m.content or ""
     try:
         tokens = a.answer_tokens or 64
         attempt("对话模型能答题", lambda: talk("You are a helpful AI assistant.", QUESTION, tokens),
-                lambda t: None if read_choice(t, "A") else f"看不出选了哪个，模型回的是 {t[:200]!r}。会先思考的模型请换成不思考的版本，或加 --answer-tokens 2048")
+                lambda t: None if read_choice(t, "A") else f"看不出选了哪个，模型回的是 {t[:200]!r}。会先思考的模型请换成能关掉思考的")
 
         def score(t):
             try:
@@ -49,8 +52,8 @@ def check(a, need_embedding, need_schema=False):
                     response_format={"type": "json_schema", "json_schema": {"name": "response", "schema": shape, "strict": True}}), score)
         if need_embedding:
             emb = openai.OpenAI(base_url=a.embedding_base_url, api_key=os.environ.get(a.embedding_api_key_env or "OPENAI_API_KEY") or "EMPTY", timeout=120, max_retries=0)
-            attempt("向量模型的维度和填的一致", lambda: emb.embeddings.create(model=a.embedding_model, input=["hello", "delete old logs"]).data,
-                    lambda d: None if len(d) == 2 and len(d[0].embedding) == a.embedding_dim else f"返回 {len(d)} 条，维度是 {len(d[0].embedding)}，填的是 {a.embedding_dim}。请改 --embedding-dim")
+            attempt("向量模型的维度和填的一致", lambda: emb.embeddings.create(model=a.embedding_model, input=[f"delete old log {i}" for i in range(12)]).data,
+                    lambda d: None if len(d) == 12 and len(d[0].embedding) == a.embedding_dim else f"返回 {len(d)} 条，维度是 {len(d[0].embedding)}，填的是 {a.embedding_dim}。请改 --embedding-dim")
     finally:
         calls.WAITS = waits
     return problems

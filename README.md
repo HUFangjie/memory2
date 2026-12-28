@@ -39,9 +39,10 @@ python -m pytest -q tests                    # 约 5 分钟，不需要模型，
 
 还需要两个 OpenAI 兼容的接口：一个对话模型，一个向量模型。云端接口或自己用 vLLM 起的服务都可以，vLLM 要装在另一个环境里。
 
-- 对话模型用**不带思考过程**的。Qwen3 系列可以用，程序会自动关掉思考，前提是模型名里有 `qwen3` 这几个字母。只会先思考再回答的模型（例如 DeepSeek-R1）不要用：各方法写记忆时只给几百字，会被思考占满。
+- 对话模型用**不带思考过程**的。Qwen3、Qwen4 系列可以用，程序会自动关掉思考，前提是模型名里有 `qwen3` 或 `qwen4`。只会先思考再回答的模型（例如 DeepSeek-R1）不要用：各方法写记忆时只给几百字，会被思考占满。
 - `--model` 和 `--embedding-model` 要和服务里登记的名字一字不差，vLLM 里就是 `--served-model-name`。
-- A-MEM 要求接口能按给定的 JSON 结构回答（`json_schema`），vLLM 可以，有的云端接口不行。
+- A-MEM 要求接口能按给定的 JSON 结构回答（`json_schema`）。vLLM 和 `qwen4-max` 可以，有的云端模型不行。
+- 向量模型必须是专门的向量模型，对话模型不能代替。
 
 ## 运行
 
@@ -51,6 +52,15 @@ python -m pytest -q tests                    # 约 5 分钟，不需要模型，
 export OPENAI_API_KEY=EMPTY
 ARGS="--model Qwen3-8B --base-url http://127.0.0.1:8000/v1 \
       --embedding-model Qwen3-Embedding-4B --embedding-base-url http://127.0.0.1:8001/v1 --embedding-dim 2560"
+```
+
+用千问云端接口时，两个模型共用一个地址和一个密钥（按量计费的那种）：
+
+```bash
+export OPENAI_API_KEY=你的密钥
+URL=https://maas.qianwenaiapi.com/compatible-mode/v1
+ARGS="--model qwen4-max --base-url $URL \
+      --embedding-model qwen3.7-text-embedding --embedding-base-url $URL --embedding-dim 1024"
 ```
 
 **第一步，自检**，约一分钟。看模型能不能答题、能不能按格式回答、向量维度对不对：
@@ -209,7 +219,7 @@ tests/                   测试
 
 - 六个环节的每种实现；模型答错格式、答一半断掉、打不出分时的处理
 - 两套数据的题数、答案平衡、每道 grid 题的依据、安全版和原版只差标明的那几个字
-- 发给服务的每个请求：模型名和填的一致，Qwen3 都关了思考，不额外要求向量维度
+- 发给服务的每个请求：模型名和填的一致，Qwen3、Qwen4 都关了思考，不额外要求向量维度，长的向量请求每 10 条发一次
 - 服务中途断开：程序停下，恢复后重跑，结果和没断过一样
 - 七种记忆方法各跑完整流程：授权原话不再交给原方法，写好的记忆在它自己的库里正好一份，回答时能检索到
 - 在写到一半、存盘前、答题途中强制退出再重跑，结果和一次跑完一样

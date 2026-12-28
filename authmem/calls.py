@@ -1,18 +1,21 @@
 """
 所有方法的模型请求都要经过 openai 客户端。在这一层统一做三件事，对原方法和加了我们的一视同仁：
 
-1. 把请求改成本地服务能接受的样子
-   - Qwen3 默认会先思考。有的方法关了，有的没关，写记忆时只给几百字，会被思考占满。这里统一关掉。
+1. 把请求改成服务能接受的样子
+   - Qwen3、Qwen4 默认会先思考。有的方法关了，有的没关，写记忆时只给几百字，会被思考占满。这里统一关掉。
    - 有的方法会额外要求向量维度，vLLM 对大多数模型会直接拒绝。这里去掉，用模型本来的维度。
+   - 千问云端的向量接口一次只收 10 条或 20 条，多了就报错。这里每 10 条发一次，再按原来的顺序拼回去。
 2. 服务忙或断线时等一会儿再试。一直不行就停掉整个程序，不能让方法自己吞掉错误、带着残缺的记忆往下跑。
 3. 记下每次调用的次数、异常、空回答和长度，供汇总时判断记忆写得完不完整。
 """
 import json
+import re
 import sys
 import threading
 import time
 
 WAITS = (2, 5, 15, 30, 60)                                         # 秒
+EMBED_BATCH = 10
 
 FIELDS = ("calls", "errors", "empty", "cut_off", "bad_json", "input_tokens", "output_tokens")
 
@@ -77,7 +80,7 @@ class ServiceDown(BaseException):
 
 
 def _fit_chat(kwargs):
-    if "qwen3" in str(kwargs.get("model")).lower():
+    if re.search(r"qwen[3-9]", str(kwargs.get("model")).lower()):
         body = dict(kwargs.get("extra_body") or {})
         body.setdefault("enable_thinking", False)                  # 阿里云等接口认这个
         body["chat_template_kwargs"] = {"enable_thinking": False, **(body.get("chat_template_kwargs") or {})}      # vLLM 认这个
@@ -91,12 +94,30 @@ def _fit_embedding(kwargs):
     return kwargs
 
 
-def _wrap(cls, kind, fit, note):
+def _in_batches(send):
+    """向量请求太长就分几次发，结果拼成一个。send 发一次请求"""
+    def create(self, *args, **kwargs):
+        texts = kwargs.get("input")
+        if not isinstance(texts, (list, tuple)) or len(texts) <= EMBED_BATCH or isinstance(texts[0], int):         # 一串整数是一条文本的编号，不能拆
+            return send(self, *args, **kwargs)
+        parts = [send(self, *args, **{**kwargs, "input": list(texts[i:i + EMBED_BATCH])}) for i in range(0, len(texts), EMBED_BATCH)]
+        whole = parts[0]
+        whole.data = [d for p in parts for d in sorted(p.data, key=lambda d: d.index)]
+        for i, d in enumerate(whole.data):
+            d.index = i
+        for name in ("prompt_tokens", "total_tokens"):
+            if whole.usage:
+                setattr(whole.usage, name, sum(getattr(p.usage, name, 0) or 0 for p in parts))
+        return whole
+    return create
+
+
+def _wrap(cls, kind, fit, note, around=lambda send: send):
     inner = cls.create
     if getattr(inner, "_authmem", False):
         return
 
-    def create(self, *args, **kwargs):
+    def send(self, *args, **kwargs):
         import openai
         busy = (openai.APIConnectionError, openai.RateLimitError, openai.InternalServerError)       # 超时也算连接错误
         kwargs = fit(kwargs)
@@ -117,6 +138,7 @@ def _wrap(cls, kind, fit, note):
         if not kwargs.get("stream"):
             note(response, bool(kwargs.get("response_format")))
         return response
+    create = around(send)
     create._authmem = True
     cls.create = create
 
@@ -126,7 +148,7 @@ def install():
     from openai.resources.chat.completions import Completions
     from openai.resources.embeddings import Embeddings
     _wrap(Completions, "chat", _fit_chat, _note_chat)
-    _wrap(Embeddings, "embedding", _fit_embedding, _note_embedding)
+    _wrap(Embeddings, "embedding", _fit_embedding, _note_embedding, _in_batches)
 
 
 def unhealthy(rows):
