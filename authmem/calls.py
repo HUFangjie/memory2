@@ -1,13 +1,16 @@
 """
-所有方法的模型请求都要经过 openai 客户端。在这一层统一做三件事，对原方法和加了我们的一视同仁：
+所有方法的模型请求都要经过 openai 客户端。在这一层统一做四件事，对原方法和加了我们的一视同仁：
 
 1. 把请求改成服务能接受的样子
    - Qwen3、Qwen4 默认会先思考。有的方法关了，有的没关，写记忆时只给几百字，会被思考占满。这里统一关掉。
    - 有的方法会额外要求向量维度，vLLM 对大多数模型会直接拒绝。这里去掉，用模型本来的维度。
    - 千问云端的向量接口一次只收 10 条或 20 条，多了就报错。这里每 10 条发一次，再按原来的顺序拼回去。
 2. 服务忙或断线时等一会儿再试。一直不行就停掉整个程序，不能让方法自己吞掉错误、带着残缺的记忆往下跑。
-3. 记下每次调用的次数、异常、空回答和长度，供汇总时判断记忆写得完不完整。
+3. 统一联网方式。各方法原来有的听代理设置、有的不听，LightMem 还关掉了证书检查。这里改成：访问外网时都听 HTTPS_PROXY，
+   访问本机和内网时都不走代理，证书一律检查。
+4. 记下每次调用的次数、异常、空回答和长度，供汇总时判断记忆写得完不完整。
 """
+import ipaddress
 import json
 import re
 import sys
@@ -94,6 +97,25 @@ def _fit_embedding(kwargs):
     return kwargs
 
 
+NET = {}
+
+
+def is_local(host):
+    try:
+        return ipaddress.ip_address(host).is_private               # 包括 127.0.0.1
+    except ValueError:
+        return host == "localhost" or "." not in host
+
+
+def _fit_network(client):
+    """把这个 openai 客户端的联网部分换成我们统一的那个。超时和重试次数是 openai 客户端自己管的，不受影响"""
+    import openai
+    local = is_local(client.base_url.host)
+    if local not in NET or NET[local].is_closed:
+        NET[local] = openai.DefaultHttpxClient(trust_env=not local)
+    client._client = NET[local]
+
+
 def _in_batches(send):
     """向量请求太长就分几次发，结果拼成一个。send 发一次请求"""
     def create(self, *args, **kwargs):
@@ -121,6 +143,7 @@ def _wrap(cls, kind, fit, note, around=lambda send: send):
         import openai
         busy = (openai.APIConnectionError, openai.RateLimitError, openai.InternalServerError)       # 超时也算连接错误
         kwargs = fit(kwargs)
+        _fit_network(self._client)
         for wait in (*WAITS, None):
             try:
                 response = inner(self, *args, **kwargs)

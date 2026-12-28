@@ -10,6 +10,7 @@ python-dotenv==1.2.5
 PyYAML==6.0.5
 pydantic==2.12.5
 httpx==0.29.0
+socksio==1.0.0
 requests==2.34.2
 torch==2.16.0
 transformers==4.46.3
