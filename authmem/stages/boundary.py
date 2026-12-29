@@ -42,7 +42,7 @@ class Line:
                 b.kinds = list({norm(r.conditions["object"]): r.conditions["object"] for r in reversed(allow)
                                 if r.conditions.get("object") and norm(r.conditions["object"]) not in asked}.values())[::-1]
             if style.weights.get("taboo", 0) >= self.min_weight:
-                b.taboos = list(style.taboos)
+                b.taboos = [t for t in style.taboos if "project" in t or any(matches(r, t) for r in ask)]        # 项目对所有操作都算；对象和场合只在露出它的那一类里算
             out[action] = b
         return out
 

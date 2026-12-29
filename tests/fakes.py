@@ -47,6 +47,9 @@ class FakeModel:
             task = re.search(r"User: (.+)", user).group(1)
             return json.dumps({"turns": [n for n in map(int, re.findall(r"^(\d+)\.", user, re.M)) if n > 1]}) if system == prompt("split") else json.dumps(
                 {"records": [dict(kind="allow", operation=task[:80], action="other", object=task[:20], place=None, project=None, quote=traps[0])]})
+        if system == prompt("compare"):
+            one = lambda op: G.loss(*parse_op(op)[:2]) if parse_op(op) else len(op) % 50
+            return json.dumps({"order": [], "scores": {k: one(op) for k, op in re.findall(r"^(\d+)\. (.+)", user, re.M)}})
         if system == prompt("loss") and not parse_op(user):
             return json.dumps({"score": len(user) % 50})
         if system == prompt("split"):

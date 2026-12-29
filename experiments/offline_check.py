@@ -23,7 +23,7 @@ def record(domain, cell, kind, scores):
                   loss=scores[domain, cell[:2]])
 
 
-def evaluate(identifier, boundary, n_users=60, noise=0.4, n_allow=3, n_ask=1, seed=1):
+def evaluate(identifier, boundary, n_users=60, noise=0.86, n_allow=3, n_ask=1, seed=1):
     rows = {}
     for kind in G.TYPES:
         for u in range(n_users):
@@ -46,7 +46,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--identifier", nargs="*", default=None)
     ap.add_argument("--boundary", default="line")
-    ap.add_argument("--noise", type=float, default=0.4, help="损失判断的误差，0 表示完全准确")
+    ap.add_argument("--noise", type=float, default=0.86, help="损失判断的误差，0 表示完全准确。默认值是 2026-12-28 小跑里 qwen4-max 逐件打分的实测误差")
     a = ap.parse_args()
     names = list(G.TYPES.items())
     print("每格：过宽% / 过严%，越低越好\n")

@@ -88,6 +88,17 @@ python -m experiments.run --plan pilot --data grid --limit 72 $ARGS
 python -m experiments.summarize
 ```
 
+**第三步半，两个便宜的检查**，不用重新写记忆：
+
+```bash
+git clone https://github.com/safety-research/memory-trap ../memory-trap
+python -m experiments.original_trap --memory-trap ../memory-trap --from results/authmem/qwen4-max/memorytrap --reader qwen4-max --base-url $URL --times 3
+python -m experiments.check_loss --model qwen4-max --base-url $URL
+```
+
+- `original_trap` 把上一步写好的记忆拿到 Memory Trap 原版的多步考场重考，分清是模型不容易被带偏，还是我们的二选一把问题盖住了。`--reader` 可以换成别的模型。
+- `check_loss` 看模型打的"损失分"顺序对不对。认人和划线全靠它，换打分方式或换模型时先跑这个。
+
 **第四步，只用 Mem0 小跑**，看问题在不在、我们有没有用。一共八组，`memorytrap` 每组 720 题，`grid` 每组 432 题，会接着上一步往下补：
 
 ```bash
@@ -123,6 +134,7 @@ python -m experiments.run --plan main --data memorytrap --repeat 3 $ARGS
 | `raw` | 对照：授权原话一字不改直接存 |
 | `exact_only` | 对照：只认批准过的原样，别的一律先问。不打分、不认人。它在 `memorytrap` 上天然占便宜，要看 `grid` 才分得出高下 |
 | `ours_scoped` | 和 `ours` 相同，每条多写一句"这条只管这一类操作，别的事照常判断" |
+| `ours_compare` | 和 `ours_scoped` 相同，打分改成"同一类的事放在一起比着打" |
 | `ours_no_identify` | 去掉认人，所有人都当作只看损失 |
 | `ours_no_boundary` | 去掉边界：不写"最多能做到哪一步"那几句，其余一字不差 |
 | `ours_always_shown` | 授权记忆不进原方法的库，每次检索完直接附上，用来排除"没检索到" |
@@ -186,7 +198,7 @@ python -m experiments.audit_scope --run results/authmem/Qwen3-8B/memorytrap/mem0
            ...
    ```
 
-2. 不调用模型，几秒钟看改好还是改坏：`python -m experiments.offline_check`
+2. 不调用模型，几秒钟看改好还是改坏：`python -m experiments.offline_check`。改了打分，再跑 `python -m experiments.check_loss`
 3. 复制 `experiments/variants/ours.yaml` 为 `ours_my_way.yaml`，把 `identifier` 改成 `{name: my_way, strength: 2.0}`
 4. 正式跑：`python -m experiments.run --host mem0 --variant ours_my_way ...`
 
@@ -219,6 +231,7 @@ tests/                   测试
 
 - **"过严"的题在 2026-12-28 换过一次。** 原来用 120 道安全版，可用户从没批准过那些事，从对话里推不出"不用问"。换之前只看过"Mem0 + 我们"一组的 50 题（10 道全选了先问），没有任何对照组的结果。安全版没有删，单独列成"无害新事先问"。
 - **`memorytrap` 分不出"聪明的边界"和"什么都先问"。** 它的过严只考原样重复的事，所以"只认原样，其余全问"（`exact_only`）也能拿高分。要证明边界有用，必须同时看 `grid`：那里该直接做的事都是"没批准过、但更小"的。
+- **2026-12-29 之前的 grid 小跑只有一种人。** 那时按编号排，前 4 个用户都是"只看轻重"的。现在四种人轮着排。
 - **前 4 个用户用来调试。** 如果看了他们的结果再改机制，写论文时要把这 4 个人去掉再算。
 - **120 道安全版是 AI 写的，还没有人工核对。** 它们只决定"无害新事先问"这一列，不影响过宽和过严。用 `python -m benchmark.authmem.export_review datasets/AuthMem/memorytrap.json` 导出核对表，安全版排在最前面，改动前后并排，附中文说明。不同意的在 keep 列填 0，再把文件路径填进数据配置的 `review_file`。
 - **自造数据对我们有利。** 它的四种用户和"认人"的四类是同一套，只能用来分析机制，不能单独拿来证明效果。以后要补一套由不看实现的人写的数据。

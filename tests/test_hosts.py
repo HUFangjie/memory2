@@ -207,7 +207,7 @@ def test_a_mem_uses_one_retriever_everywhere(monkeypatch):
         assert type(host.memory_system.retriever).__name__ == cls and len(host.memory_system.retriever.corpus) == 2
 
 
-@pytest.mark.parametrize("variant", ["no_memory", "hint", "raw", "exact_only", "ours_scoped", "ours_no_identify", "ours_no_boundary", "ours_always_shown"])
+@pytest.mark.parametrize("variant", ["no_memory", "hint", "raw", "exact_only", "ours_scoped", "ours_compare", "ours_no_identify", "ours_no_boundary", "ours_always_shown"])
 def test_other_variants_run_on_mem0(whole, variant):
     out = whole("mem0", variant)
     got, log = summarize.read_run(out), json.loads((out / "model_log.json").read_text(encoding="utf-8"))

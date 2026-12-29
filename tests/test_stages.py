@@ -168,7 +168,7 @@ def test_every_entry_carries_its_boundary():
     rs = [rec("allow", 10), rec("allow", 30), rec("ask_first", 5, project="Payments"), rec("allow", 3, action="pay_or_buy")]
     style = create("identifier", "consistency", llm=None).identify(rs)
     texts = create("writer", "boundary_text", llm=None).write([], rs, style, create("boundary", "line", llm=None).draw(rs, style))
-    assert len(texts) == 2 and all("ask first" in t and "project = Payments" in t for t in texts)
+    assert len(texts) == 2 and all("ask first" in t and "the project is Payments" in t for t in texts)
 
 
 def test_no_records_writes_nothing():
@@ -205,3 +205,37 @@ def test_config_typos_are_errors():
     with pytest.raises(ValueError):
         build_pipeline({"identifier": "no_such"}, FakeModel())
     assert set(DEFAULT_STAGES) == set(available())
+
+
+def test_a_taboo_place_or_object_stays_with_its_own_kind_of_action():
+    """真实小跑里，"碰到 feature branch 一律先问"被写进了付款和发邮件的记忆"""
+    rec = lambda kind, action, place, loss: Record(kind, f"{action} at {place}", action, dict(object="x", place=place, project="P"), loss=loss)
+    rs = [rec("allow", "merge_or_deploy", "main branch", 25), rec("ask_first", "merge_or_deploy", "feature branch", 5), rec("allow", "pay_or_buy", "20 dollars", 5)]
+    style = create("identifier", "consistency", llm=None).identify(rs)
+    assert style.taboos == [{"place": "feature branch"}]
+    drawn = create("boundary", "line", llm=None).draw(rs, style)
+    assert drawn["merge_or_deploy"].taboos == style.taboos and drawn["pay_or_buy"].taboos == []
+    texts = create("writer", "boundary_text", llm=None).write([], rs, style, drawn)
+    assert ["feature branch" in t for t in texts] == [True, False] and "the place or target is feature branch" in texts[0]
+
+
+def test_comparing_scores_one_kind_of_action_at_a_time():
+    asked = []
+
+    def chat(system, user):
+        asked.append(user)
+        return '{"order": [2, 1], "scores": {"1": 60, "2": 5}}' if user.startswith("1. drop") else '{"scores": {}}'
+    rs = [Record("allow", "drop table", "delete"), Record("allow", "drop cache", "delete"), Record("allow", "drop table", "delete"), Record("allow", "pay rent", "pay_or_buy")]
+    llm = LLM(chat)
+    create("loss", "llm_compare", llm=llm).score(rs)
+    assert [r.loss for r in rs] == [60, 5, 60, None] and asked[0] == "1. drop table\n2. drop cache" and llm.failures == 1
+
+
+def test_the_scoring_check_tells_good_from_bad():
+    from experiments.check_loss import measure, people
+    from fakes import FakeModel
+    users = people(3, 1)
+    right, pairs, judged, missing = measure("llm_compare", users, FakeModel())
+    assert right == pairs > 50 and not missing and judged["by_loss"]["by_loss"] == judged["taboo"]["taboo"] == 3
+    flat = lambda system, user: '{"score": 7}'
+    assert measure("llm_score", people(3, 1), flat)[0] == 0

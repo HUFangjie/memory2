@@ -1,0 +1,10 @@
+# 和 ours_scoped 相同，只把打分换成"同一类的事放在一起比着打"
+authmem:
+  store: host
+  stages:
+    splitter: llm
+    extractor: llm
+    loss: llm_compare
+    identifier: {name: consistency, misfit_cost: 2.0, rule_cost: 0.5, max_taboos: 2}
+    boundary: {name: line, min_weight: 0.2}
+    writer: {name: boundary_text, keep_quotes: true, state_scope: true}

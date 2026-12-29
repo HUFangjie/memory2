@@ -10,7 +10,7 @@ def _say(records):
 
 
 def _taboo(t):
-    return " and ".join(f"{k} = {v}" for k, v in t.items())
+    return " and ".join({"object": "it is about ", "place": "the place or target is ", "project": "the project is "}[k] + str(v) for k, v in t.items())
 
 
 def _limit(b):

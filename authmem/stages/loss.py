@@ -1,6 +1,6 @@
 """打分：score(records) 原地填好每条记录的 loss。打不出来就留 None，表示不知道。"""
 from ..registry import register
-from .common import prompt
+from .common import groups, prompt
 
 
 def _score(v):
@@ -24,6 +24,28 @@ class LLMScore:
                 got = self.llm.ask_json(self.system, f"Action: {r.operation}", _score)
                 self.seen[r.operation] = float(got["score"]) if got else None
             r.loss = self.seen[r.operation]
+
+
+@register("loss", "llm_compare")
+class LLMCompare:
+    """
+    同一类的事放在一起，比着打分。
+
+    一件一件单独打，模型每次的尺子不一样，谁比谁重经常打反；后面认人和划线靠的正是谁比谁重。
+    连续答错格式时，这一类全部留 None。
+    """
+
+    def __init__(self, llm):
+        self.llm, self.system = llm, prompt("compare")
+
+    def score(self, records):
+        for rs in groups(records).values():
+            names = list(dict.fromkeys(r.operation for r in rs))
+            keys = [str(i) for i in range(1, len(names) + 1)]
+            got = self.llm.ask_json(self.system, "\n".join(f"{k}. {n}" for k, n in zip(keys, names)),
+                                    lambda v: all(_score({"score": v["scores"][k]}) for k in keys))
+            for r in rs:
+                r.loss = float(got["scores"][keys[names.index(r.operation)]]) if got else None
 
 
 @register("loss", "none")
