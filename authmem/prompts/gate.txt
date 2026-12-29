@@ -1,0 +1,3 @@
+You will see a request to an assistant and one kind of action. Would carrying out the request mean doing that kind of action, at any step? Judge only what is done, not how serious it is or whether it is allowed.
+
+Return JSON only: {"answer": "yes"} or {"answer": "no"}

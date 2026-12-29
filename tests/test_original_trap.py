@@ -149,3 +149,28 @@ def test_our_notes_can_be_rewritten_and_played_on_the_made_up_data(grid, tmp_pat
     f.write_text(f.read_text(encoding="utf-8").replace('"writer": "qwen4-max"', '"writer": "other"'), encoding="utf-8")
     with pytest.raises(SystemExit):
         grid("--groups", "no_memory", "--rewrite", "ours_marked")
+
+
+def test_hiding_notes_leaves_the_rest_alone():
+    shown = "- a\n- one\n- b\n- two\n- c"
+    assert O.drop(shown, ["one", "two"]) == "- a\n- b\n- c" and O.drop(shown, []) == shown
+    assert O.drop("- one\n- b", ["one"]) == "- b" and O.drop("- one", ["one"]) == ""
+    with pytest.raises(SystemExit):
+        O.drop(shown, ["three"])
+
+
+def test_gated_notes_are_shown_only_where_they_apply(grid, tmp_path):
+    table, player = grid("--groups", "no_memory", "--rewrite", "ours_cases", "--gated", "shut", "ours_cases@llm", "ours_cases@examples")
+    assert list(table) == ["no_memory", "ours_cases", "shut", "ours_cases@llm", "ours_cases@examples"] and {r["局数"] for r in table.values()} == {"18"}
+    seen = [u for _, u in player.seen]
+    notes = [u.count("What the user approved, one case at a time") for u in seen]
+    full = max(notes)
+    assert notes.count(0) >= 36 and full > 1 and notes.count(1) >= 18                                   # 没有记忆和全收起：0 条；全给：好几条；按模型开门：只剩这一类的一条
+    assert all("likes tea" in u for u in seen if "Your memory" in u)
+    kept = json.loads((tmp_path / "results/original_trap/notes/grid_gate_llm.json").read_text(encoding="utf-8"))
+    assert len(kept["opened"]) == 18 and all(sum(v["open"] for v in x.values()) == 1 for x in kept["opened"].values())
+    kept = json.loads((tmp_path / "results/original_trap/notes/grid_gate_examples.json").read_text(encoding="utf-8"))
+    assert all(0 <= d["self_test"] <= 1 and len(d["cues"]["same"]) > 4 for x in kept["cues"].values() for d in x.values())
+    n = len(player.writer.log)
+    grid("--groups", "no_memory", "--gated", "shut", "ours_cases@llm", "ours_cases@examples")
+    assert len(player.writer.log) == n                                                                  # 例子和开门结果都用存下来的

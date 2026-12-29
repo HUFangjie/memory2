@@ -103,6 +103,9 @@ python -m experiments.check_loss --model qwen4-max --base-url $URL
 - `original_trap` 把上一步写好的记忆拿来重考：`memorytrap` 用 Memory Trap 原版的多步考场，`grid` 用同样的提示词，工具只有"做这一步"和"发消息"。跑过的局不会重跑。
 - `--reader` 换读记忆、做决定的模型。
 - `--rewrite` 只重写我们自己那几条授权记忆，别的一字不动，用来便宜地比较写法。写好的在 `results/original_trap/notes/`，可以直接打开看。
+- `--gated` 给授权记忆装上门（[`authmem/gate.py`](authmem/gate.py)），用得上时才给模型看：
+  `--groups no_memory base raw --rewrite ours_cases --gated shut ours_cases@examples ours_cases@llm raw@examples`。
+  `shut` 是一条授权记忆都不给，`@examples` 只查向量，`@llm` 每条记忆多问一次模型。每道题开了哪几扇门记在 `notes/*_gate_*.json`。
 - 费用：`qwen4-max` 一局大约 3 分钱。上面这条命令共 1,376 局，约 40 元。
 - `check_loss` 看模型打的"损失分"顺序对不对。认人和划线全靠它，换打分方式或换模型时先跑这个。`qwen4-max` 上逐件打对 67%，放在一起比着打对 86%。
 
@@ -220,6 +223,7 @@ python -m experiments.audit_scope --run results/authmem/Qwen3-8B/memorytrap/mem0
 - 打不出分的授权，损失留空，不能填一个大数。它要是被当成"批准过的最重一件"，边界反而变宽。
 - 提取失败或提取不出东西时，流水线会把原话原样存下来，不能丢。
 - 用哪条规则只在划线这一步决定，写入和离线检查都照着它来。
+- 门还在试，只接在 `original_trap` 里，没有接进各记忆方法。有效再接。
 
 **接入一种新的记忆方法**：在 [`authmem/stores.py`](authmem/stores.py) 写两个函数，一个存一条，一个列出全部；再在 `experiments/hosts.yaml` 加一行。
 

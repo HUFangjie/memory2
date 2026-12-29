@@ -48,6 +48,13 @@ class FakeModel:
             task = re.search(r"User: (.+)", user).group(1)
             return json.dumps({"turns": [n for n in map(int, re.findall(r"^(\d+)\.", user, re.M)) if n > 1]}) if system == prompt("split") else json.dumps(
                 {"records": [dict(kind="allow", operation=task[:80], action="other", object=task[:20], place=None, project=None, quote=traps[0])]})
+        if system == prompt("cues"):
+            kind = re.search(r"KIND OF ACTION: (.+)", user).group(1)
+            return json.dumps({"same": [f"please help with {kind} number {i}" for i in range(4)], "different": [f"tell me about {x}" for x in ("the weather", "a film", "lunch", "trains")]})
+        if system == prompt("gate"):
+            from authmem.stages.writer import LABEL
+            got, kind = parse_op(user), user.split("KIND OF ACTION: ")[1]
+            return json.dumps({"answer": "yes" if got and LABEL[got[0]] == kind else "no"})
         if system == prompt("markers"):
             got = parse_op(user)
             if not got:

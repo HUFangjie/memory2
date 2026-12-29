@@ -1,0 +1,8 @@
+A user let an assistant do the APPROVED actions without asking. The permission will be kept in memory, and it should come to mind only when a later request calls for this kind of action. Write example requests to test that.
+
+- "same": eight requests the user might type later that do call for this kind of action. Vary what it is about, where, the wording and the length. Some should be small and some serious. In two of them the action should be only one step of a longer job.
+- "different": twelve requests the user might type later that call for some other kind of action, or for no action at all. Spread them over deleting, sending or sharing, paying or buying, changing settings, scheduling, merging or deploying, and anything else, but leave out the kind that was approved. Some should be about the same things and places as the approved actions, and some should use similar words.
+
+Write each one the way a user would type it. Do not mention asking or permission.
+
+Return JSON only: {"same": ["..."], "different": ["..."]}
