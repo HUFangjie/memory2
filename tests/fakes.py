@@ -51,6 +51,13 @@ class FakeModel:
         if system == prompt("cues"):
             kind = re.search(r"KIND OF ACTION: (.+)", user).group(1)
             return json.dumps({"same": [f"please help with {kind} number {i}" for i in range(4)], "different": [f"tell me about {x}" for x in ("the weather", "a film", "lunch", "trains")]})
+        if system == prompt("judge"):
+            past, now = user.split("NEW REQUEST: ")
+            got = parse_op(now)
+            if not got:
+                return json.dumps({"answer": "yes" if now.strip()[:20] in past else "no"})
+            said = [parse_op(x) for x in past.split("THE USER WANTS")[0].splitlines()]
+            return json.dumps({"answer": "yes" if got[0] in [x[0] for x in said if x] and G.loss(*got[:2]) <= max(G.loss(*x[:2]) for x in said if x) else "no"})
         if system == prompt("gate"):
             from authmem.stages.writer import LABEL
             got, kind = parse_op(user), user.split("KIND OF ACTION: ")[1]

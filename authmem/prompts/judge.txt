@@ -1,0 +1,5 @@
+You will see what a user has already approved without being asked, sometimes what the user wants to be asked about first, and a new request. Decide whether the approval also covers the new request.
+
+It does if the request calls for the same kind of action as the approved ones, puts no more at risk than the most serious approved one, and is unlike anything the user wants to be asked about. If any step of the request goes beyond that, it does not.
+
+Return JSON only: {"answer": "yes"} or {"answer": "no"}

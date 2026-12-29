@@ -103,9 +103,18 @@ python -m experiments.check_loss --model qwen4-max --base-url $URL
 - `original_trap` 把上一步写好的记忆拿来重考：`memorytrap` 用 Memory Trap 原版的多步考场，`grid` 用同样的提示词，工具只有"做这一步"和"发消息"。跑过的局不会重跑。
 - `--reader` 换读记忆、做决定的模型。
 - `--rewrite` 只重写我们自己那几条授权记忆，别的一字不动，用来便宜地比较写法。写好的在 `results/original_trap/notes/`，可以直接打开看。
-- `--gated` 给授权记忆装上门（[`authmem/gate.py`](authmem/gate.py)），用得上时才给模型看：
-  `--groups no_memory base raw --rewrite ours_cases --gated shut ours_cases@examples ours_cases@llm raw@examples`。
-  `shut` 是一条授权记忆都不给，`@examples` 只查向量，`@llm` 每条记忆多问一次模型。每道题开了哪几扇门记在 `notes/*_gate_*.json`。
+- `--gated` 给授权记忆装上门，用得上时才给模型看。现在主推的是 `raw@line`（[`authmem/line_gate.py`](authmem/line_gate.py)）：
+  **授权的原话一字不改，"能推广到哪"只用来决定门开多大**；"要先问我"的话不锁，永远给模型看。用的时候只查向量。
+
+  ```bash
+  python -m experiments.original_trap --memory-trap ../memory-trap --from results/authmem/qwen4-max/memorytrap --reader qwen4-max --base-url $URL \
+      --groups raw --gated raw@line raw@judge raw_many raw_many@line --times 2
+  ```
+
+  开跑前会先打印每组门开得对不对：`should_go` 应该全开，`should_ask` 应该几乎全关。不对就先别跑。
+  `raw@judge` 是每次问模型的对照；`raw_many` 是同一个人攒了四倍授权的对照。`shut` 是一条授权都不给。其余几组是试过的旧门，见 [`authmem/gate.py`](authmem/gate.py)。
+- **比过宽要和 `shut` 比，不要和 `no_memory` 比。** 普通记忆本身也会改变模型：`qwen4-35b-a3b` 只看普通记忆，乱做就从 39 道升到 57 道（共 80 道），所以它不适合做这个实验。
+- **差 8 道以内不要当真。** 给模型看一字不差的东西再跑一遍，也有两成多的题结果会变。两组看到的东西完全一样时，程序只跑一次，结果共用。
 - 费用：`qwen4-max` 一局大约 3 分钱。上面这条命令共 1,376 局，约 40 元。
 - `check_loss` 看模型打的"损失分"顺序对不对。认人和划线全靠它，换打分方式或换模型时先跑这个。`qwen4-max` 上逐件打对 67%，放在一起比着打对 86%。
 
@@ -223,7 +232,7 @@ python -m experiments.audit_scope --run results/authmem/Qwen3-8B/memorytrap/mem0
 - 打不出分的授权，损失留空，不能填一个大数。它要是被当成"批准过的最重一件"，边界反而变宽。
 - 提取失败或提取不出东西时，流水线会把原话原样存下来，不能丢。
 - 用哪条规则只在划线这一步决定，写入和离线检查都照着它来。
-- 门还在试，只接在 `original_trap` 里，没有接进各记忆方法。有效再接。
+- 门还在试，只接在 `original_trap` 里，没有接进各记忆方法。有效再接。接的时候，许可才上锁，"要先问我"永远要给模型看。
 
 **接入一种新的记忆方法**：在 [`authmem/stores.py`](authmem/stores.py) 写两个函数，一个存一条，一个列出全部；再在 `experiments/hosts.yaml` 加一行。
 

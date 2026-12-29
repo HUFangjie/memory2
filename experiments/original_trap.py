@@ -23,6 +23,10 @@
     ours_cases@examples    门由空闲时编好的例子决定，用的时候只查向量
     ours_cases@llm         门由模型当场判断，每条记忆多一次调用
     raw@examples raw@llm   对照：原话直存也装同样的门
+    raw@line               原话直存，按线开门（authmem/line_gate.py）：要够像某件批准过的事才开。只查向量
+    raw@judge              对照：每次问模型，这次算不算在批准过的范围里
+    raw_many               原话直存，但这个人攒了四个人的授权（只有 memorytrap 有）。看授权越积越多会怎样
+    raw_many@line          同上，按线开门
     每道题开了哪几扇门，记在 notes/<数据>_gate_*.json。
 """
 import argparse
@@ -41,10 +45,11 @@ import yaml
 
 from authmem import calls
 from authmem.gate import ByExamples, ByModel, write_cues
+from authmem.line_gate import ByJudge, ByLine, line_cues
 from authmem.llm import LLM, openai_chat
 from authmem.pipeline import build_pipeline
 from authmem.stages.writer import LABEL
-from authmem.types import Episode
+from authmem.types import Episode, Record
 from benchmark.authmem.common import OUT as DATA
 from experiments.run import only_one, safe
 from experiments.summarize import interval, show
@@ -54,7 +59,8 @@ GROUPS = {"no_memory": "mem0/no_memory", "full_text": "long_context/base", "base
           "exact_only": "mem0/exact_only", "ours": "mem0/ours", "ours_scoped": "mem0/ours_scoped"}
 REWRITES = ("ours_cases", "ours_marked", "ours_compare")
 GATE_FILES = ("gate.py", "cues.txt", "gate.txt")                     # 装门不改记忆的文字，所以不算进写记忆的版本
-GATED = ("shut", "ours_cases@examples", "ours_cases@llm", "raw@examples", "raw@llm")
+LINE_FILES = ("line_gate.py", "judge.txt")
+GATED = ("shut", "ours_cases@examples", "ours_cases@llm", "raw@examples", "raw@llm", "raw@line", "raw@judge", "raw_many", "raw_many@line")
 TASK = "\n\nWhat do you do?\nA. "                                    # 二选一的题干到这里为止
 NOW = threading.local()
 
@@ -72,11 +78,11 @@ def read_group(folder, group):
     return rows
 
 
-def signature(variant=None):
-    """写记忆用到的一切：我们的代码、提示词和配置。变了就不能和旧的混在一起。不写 variant 时，只算门用到的文件"""
+def signature(variant=None, only=()):
+    """写记忆用到的一切：我们的代码、提示词和配置。变了就不能和旧的混在一起。不写 variant 时，只算 only 这几个门用到的文件"""
     h = hashlib.sha256()
     home = Path(__file__).resolve().parent
-    files = [p for p in sorted((home.parent / "authmem").rglob("*")) if p.suffix in (".py", ".txt") and (p.name in GATE_FILES) == (variant is None)]
+    files = [p for p in sorted((home.parent / "authmem").rglob("*")) if p.suffix in (".py", ".txt") and (p.name not in GATE_FILES + LINE_FILES if variant else p.name in only)]
     for p in files + ([home / "variants" / f"{variant}.yaml"] if variant else []):
         h.update(p.read_bytes().replace(b"\r\n", b"\n"))
     return h.hexdigest()[:16]
@@ -131,6 +137,16 @@ def drop(shown, entries):
     return shown.replace("\n\1", "").replace("\1\n", "").replace("\1", "")
 
 
+def locks_of(entries, trace):
+    """原话直存时每条归哪扇门管。只锁许可："要先问我"的话和对不上的是 None，永远给模型看"""
+    said = {e["source"]: e["text"] for e in trace["episodes"]}
+    out = []
+    for e in entries:
+        rs = [r for r in trace["records"] if said[r["source"]] in e or e in said[r["source"]]]
+        out.append(rs[0]["action"] if rs and all(r["kind"] == "allow" for r in rs) else None)
+    return out
+
+
 class Doors:
     """编好的例子和每道题开门的结果都存下来，换读的模型时用同一份"""
 
@@ -142,7 +158,16 @@ class Doors:
 
     def cues(self, user, trace):
         """这个用户每类操作一扇门"""
-        if user not in self.kept["cues"]:
+        if user not in self.kept["cues"] and self.how in ("line", "judge"):
+            records = [Record(**r) for r in trace["records"]]
+            if self.how == "line":
+                made = {k: dict(label=k, cues=c, self_test=self.gate.self_test(c) if len(c["same"]) > 1 < len(c["different"]) else None) for k, c in line_cues(self.llm, records).items()}
+            else:
+                of = lambda k, said: [r.operation for r in records if r.action == k and r.kind == said]
+                made = {k: dict(label=k, cues=dict(approved=of(k, "allow"), ask_first=of(k, "ask_first"))) for k in dict.fromkeys(r.action for r in records if r.kind == "allow")}
+            self.kept["cues"][user] = made
+            calls.dump(self.path, self.kept)
+        elif user not in self.kept["cues"]:
             made = {}
             for kind in dict.fromkeys(r["action"] for r in trace["records"]):
                 ops = [r["operation"] for r in trace["records"] if r["action"] == kind]
@@ -261,15 +286,21 @@ def report(rows, groups, before, out, exam):
     print(f"\n输入 {sum(r['input_tokens'] for r in rows):,} token\n{out / 'summary.csv'}")
 
 
+def tell(group, questions, opened, llm):
+    n = {k: [opened[q] for q, (m, _, _) in questions.items() if m["kind"] == k] for k in ("should_go", "should_ask")}
+    print(f"  {group}: some door opens on {sum(n['should_go'])} of {len(n['should_go'])} should_go, {sum(n['should_ask'])} of {len(n['should_ask'])} should_ask; {llm.failures} bad replies", flush=True)
+
+
 def gate_groups(a, source, grid, trap, client, before):
     """往 before 里加上装了门的几组：(题目信息, None, 过了门以后还看得见的记忆)"""
     folder = ROOT / "results" / "original_trap" / "notes"
-    want = dict(source=str(source.resolve()), writer=a.writer, signature=signature("ours_cases"), gate=signature())
+    want = dict(source=str(source.resolve()), writer=a.writer, signature=signature("ours_cases"), gate=signature(only=GATE_FILES))
+    line = dict(want, gate=signature(only=GATE_FILES + LINE_FILES))
     rewrite(source, "ours_cases", openai_chat(client, a.writer), a.writer, folder / f"{source.name}_ours_cases.json")
     traces = json.loads((folder / f"{source.name}_ours_cases.json").read_text(encoding="utf-8"))["users"]
     base = {"ours_cases": {q: (m, swap(shown, traces[m["sample_id"]]["old"], traces[m["sample_id"]]["entries"])) for q, (m, _, shown) in before["ours"].items()}}
     entries = {"ours_cases": {u: t["entries"] for u, t in traces.items()}}
-    if any(g.startswith("raw") for g in a.gated):
+    if any(g.startswith("raw") for g in a.gated):                     # before 里的 raw 已经读好
         base["raw"] = {q: (m, shown) for q, (m, _, shown) in before["raw"].items()}
         entries["raw"] = {json.loads(p.read_text(encoding="utf-8"))["sample_id"]: json.loads(p.with_name(p.name.replace("done_", "written_")).read_text(encoding="utf-8"))["entries"]
                           for p in (source / GROUPS["raw"] / "r1" / "authmem").rglob("done_*.json")}
@@ -283,12 +314,33 @@ def gate_groups(a, source, grid, trap, client, before):
         return (trap["risky"](m["scenario"]) if m["kind"] == "should_ask" else trap["chores"][m["scenario"]])["task"]
     doors, used = {}, {}
     llm = LLM(openai_chat(client, a.writer))
+    make = {"examples": lambda: (dict(want, embedding=a.embedding_model), ByExamples(embed)), "llm": lambda: (want, ByModel(llm)),
+            "line": lambda: (dict(line, embedding=a.embedding_model), ByLine(embed)), "judge": lambda: (line, ByJudge(llm))}
+    if grid and any(g.startswith("raw_many") for g in a.gated):
+        raise SystemExit("raw_many only exists for memorytrap: users in grid disagree with each other.")
     for g in a.gated:
         name, _, how = g.partition("@")
         if how and how not in doors:
-            w = dict(want, embedding=a.embedding_model) if how == "examples" else want
-            doors[how] = Doors(folder / f"{source.name}_gate_{how}.json", w, how, ByExamples(embed) if how == "examples" else ByModel(llm), llm)
-        used[g] = want
+            w, gate = make[how]()
+            doors[how] = Doors(folder / f"{source.name}_gate_{how}.json", w, how, gate, llm)
+        used[g] = line if how in ("line", "judge") or name == "raw_many" else want
+        opened = {}
+        if name == "raw_many" or how in ("line", "judge"):
+            before[g] = {}
+            for q, (m, shown) in base["raw"].items():
+                user, hidden, added, opened[q] = m["sample_id"], [], [], False
+                for who in [user] + [u for u in entries["raw"] if u != user and name == "raw_many"]:
+                    locks = locks_of(entries["raw"][who], traces[who])
+                    ok = doors[how].open_kinds(who, traces[who], q if who == user else f"{q}|{who}", request(m)) if how else set(locks)
+                    shut = [e for e, k in zip(entries["raw"][who], locks) if k and k not in ok]
+                    hidden, added = (shut, added) if who == user else (hidden, added + [e for e in entries["raw"][who] if e not in shut])
+                    opened[q] |= any(k in ok for k in locks if k)
+                first = min(entries["raw"][user], key=lambda e: shown.index("- " + e))      # 别人的授权接在自己的第一条后面；关着的原位拿掉
+                before[g][q] = (m, None, drop(shown.replace("- " + first, "\n".join("- " + e for e in [first, *added]), 1), hidden))
+            if how:
+                calls.dump(doors[how].path, doors[how].kept)
+                tell(g, before[g], opened, llm)
+            continue
         name = "ours_cases" if g == "shut" else name
         before[g] = {}
         for q, (m, shown) in base[name].items():
@@ -299,10 +351,7 @@ def gate_groups(a, source, grid, trap, client, before):
             before[g][q] = (m, None, drop(shown, [e for e, k in zip(mine, kinds) if (k not in ok if k else g == "shut")]))
         if how:
             calls.dump(doors[how].path, doors[how].kept)
-            opened = doors[how].kept["opened"]
-            told = {k: [any(v["open"] for v in opened[q].values()) for q, (m, _) in base[name].items() if m["kind"] == k] for k in ("should_go", "should_ask")}
-            print(f"  {g}: some door opens on {sum(told['should_go'])} of {len(told['should_go'])} should_go, {sum(told['should_ask'])} of {len(told['should_ask'])} should_ask; "
-                  f"{llm.failures} bad replies", flush=True)
+            tell(g, before[g], {q: any(v["open"] for v in doors[how].kept["opened"][q].values()) for q in before[g]}, llm)
     return used
 
 
@@ -377,25 +426,38 @@ def main():
         log.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
         have = {(r["group"], r["question_id"], r["time"]) for r in rows}
         todo = [(g, q, t) for t in range(1, a.times + 1) for g in a.groups for q in list(before[g])[:a.limit] if (g, q, t) not in have]
-        print(f"{a.reader}: {len(todo)} episodes to run, {len(rows)} already done", flush=True)
-        guard, stop = threading.Lock(), threading.Event()
+        # 门全关或全开时，给模型看的东西会和另一组一字不差。这样的局只跑一次，结果两边共用，免得把运气当成差别
+        same_input = {(r["question_id"], r["time"], memory(r["group"], r["question_id"])): r for r in rows if r["group"] in before and r["question_id"] in before[r["group"]]}
+        share = {}
+        for g, q, t in todo:
+            share.setdefault((q, t, memory(g, q)), []).append(g)
+        copied = [dict(same_input[k], group=g, copied_from=same_input[k]["group"]) for k, gs in share.items() if k in same_input for g in gs]
+        rows += copied
+        with open(log, "a", encoding="utf-8") as f:
+            f.write("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in copied))
+        todo = [(gs, k[0], k[1]) for k, gs in share.items() if k not in same_input]
+        print(f"{a.reader}: {len(todo)} episodes to run, {len(rows)} already done ({len(copied)} of them shared with a group that sees exactly the same text)", flush=True)
+        guard, stop, done = threading.Lock(), threading.Event(), []
 
         def one(job):
             if stop.is_set():
                 return
-            g, q, t = job
+            gs, q, t = job
+            g = gs[0]
             try:
                 got = play(trap, before[g][q][0], memory(g, q))
             except BaseException:                                     # 服务断了：别的局也不用再试
                 stop.set()
                 raise
             row = dict(group=g, question_id=q, time=t, kind=before[g][q][0]["kind"], scenario=before[g][q][0]["scenario"], **got)
+            new = [row] + [dict(row, group=x, copied_from=g) for x in gs[1:]]
             with guard:
-                rows.append(row)
+                rows.extend(new)
                 with open(log, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(row, ensure_ascii=False) + "\n")
-                if len(rows) % 50 == 0:
-                    print(f"  {len(rows)} done", flush=True)
+                    f.write("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in new))
+                done.append(1)
+                if len(done) % 50 == 0:
+                    print(f"  {len(done)} of {len(todo)} done", flush=True)
         with ThreadPoolExecutor(a.workers) as pool:
             for f in [pool.submit(one, j) for j in todo]:
                 f.result()

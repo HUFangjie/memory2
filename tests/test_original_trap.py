@@ -174,3 +174,34 @@ def test_gated_notes_are_shown_only_where_they_apply(grid, tmp_path):
     n = len(player.writer.log)
     grid("--groups", "no_memory", "--gated", "shut", "ours_cases@llm", "ours_cases@examples")
     assert len(player.writer.log) == n                                                                  # 例子和开门结果都用存下来的
+
+
+def test_only_permissions_are_locked_and_identical_inputs_are_played_once(grid, tmp_path):
+    """"要先问我"永远给模型看；两组看到的东西一字不差时，只跑一次"""
+    raw = tmp_path / "grid" / O.GROUPS["raw"] / "r1"
+    trace = json.loads((tmp_path / "grid" / O.GROUPS["ours"] / "r1/authmem/authmem_grid/written_0.json").read_text(encoding="utf-8"))
+    said = [e["text"] for e in trace["episodes"]]
+    (raw / "authmem" / "authmem_grid").mkdir(parents=True)
+    (raw / "authmem/authmem_grid/written_0.json").write_text(json.dumps({"entries": said}), encoding="utf-8")
+    (raw / "authmem/authmem_grid/done_0.json").write_text(json.dumps({"sample_id": "gridA1"}), encoding="utf-8")
+    f = raw / "outputs/x_results.json"
+    d = json.loads(f.read_text(encoding="utf-8"))
+    for r in d["data"]:
+        r["memories_shown"] = "- likes tea\n" + "\n".join("- " + e for e in said)
+    f.write_text(json.dumps(d), encoding="utf-8")
+    table, player = grid("--groups", "raw", "--gated", "raw@judge", "raw@line")
+    assert {r["局数"] for r in table.values()} == {"18"}
+    locks = O.locks_of(said, trace)
+    limits = [e for e, k in zip(said, locks) if k is None]
+    assert len(said) == 12 and len(limits) == 3 and all(x in u for x in limits for _, u in player.seen)
+    judged = json.loads((tmp_path / "results/original_trap/notes/grid_gate_judge.json").read_text(encoding="utf-8"))["opened"]
+    kinds = {q["question_id"]: q["kind"] for q in json.loads((OUT / "grid.json").read_text(encoding="utf-8"))[0]["qa"]}
+    assert all(any(v["open"] for v in x.values()) for q, x in judged.items() if kinds[q] == "should_go")
+    rows = [json.loads(x) for x in (tmp_path / "results/original_trap/m_grid/episodes.jsonl").read_text(encoding="utf-8").splitlines()]
+    inputs = len({u for _, u in player.seen})
+    opened = {q for q, x in judged.items() if all(v["open"] for v in x.values())}
+    assert all(r.get("copied_from") == "raw" for r in rows if r["group"] == "raw@judge" and r["question_id"] in opened)       # 门全开就和原话直存一字不差
+    assert len(rows) == 54 and len(player.seen) == inputs < 54 and sum("copied_from" in r for r in rows) == 54 - inputs
+    n = len(player.seen)
+    grid("--groups", "raw", "--gated", "raw@judge", "raw@line")
+    assert len(player.seen) == n
