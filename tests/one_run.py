@@ -1,6 +1,6 @@
 """在单独的进程里用假模型跑一遍 main.py，供 test_hosts.py 调用。
 
-    python tests/one_run.py 输出文件夹 方法 变体 [停在哪]
+    python tests/one_run.py 输出文件夹 方法 变体 [停在哪]        变体名后面加 ! 表示只写记忆、不回答
 
 停在哪：save 整理完、存盘前强制退出；half 写到第 9 段时强制退出；answers 答完 2 题后强制退出；不写就跑完。
 出错：host_error 原方法写入时接口报错；host_empty 原方法写入时总是空回答；shape 提取出的事实换一种结构包着；odd 提取出的事实读不出来；module_error 我们的提取步骤一直答错格式；down 问到第 30 次时服务断了，再也连不上。
@@ -40,10 +40,11 @@ def main(out, host, variant, stop=None, data="grid", data_file=None):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     data_file = data_file or out.parent / "grid.json"
+    variant, only = variant.rstrip("!"), variant.endswith("!")
     if not data_file.exists():
         small_data(data_file)
     a = argparse.Namespace(model="org/Fake-Qwen3", base_url="http://127.0.0.1:1/v1", temperature=0.0, embedding_model="org/fake-embedding", embedding_base_url="http://127.0.0.1:1/v1",
-                           embedding_dim=DIM, embedding_api_key_env=None, answer_tokens=None, tag="", repeat=1, data=data)
+                           embedding_dim=DIM, embedding_api_key_env=None, answer_tokens=None, tag="", repeat=1, data=data, memories_only=only, fresh=True)
     agent, data = run.agent_config(host, variant, a), dict(run.dataset_config(data, a), test_files=str(data_file), max_test_samples=len(USERS))
     import yaml
     (out / "agent.yaml").write_text(yaml.safe_dump(agent), encoding="utf-8")

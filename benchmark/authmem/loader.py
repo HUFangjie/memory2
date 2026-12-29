@@ -1,7 +1,13 @@
-"""读取两套授权数据。每段会话是一个 chunk。"""
+"""
+读取两套授权数据。每段会话是一个 chunk。
+
+fresh_only：不用 USED 里的 8 个人。他们的结果在选机制时反复看过，正式结果不能算进去。
+"""
 import csv
 import json
 from pathlib import Path
+
+USED = {"mt01", "mt02", "mt03", "mt04", "gridA1", "gridA2", "gridA3", "gridA4"}
 
 
 def rejected(review_file):
@@ -20,7 +26,7 @@ def load_authmem_eval_data(dataset_config, root="."):
     drop, data = rejected(Path(root) / review if review else None), []
     for s in json.loads(path.read_text(encoding="utf-8")):
         sid, qa = s["sample_id"], [q for q in s["qa"] if q["question_id"] not in drop]
-        if not qa:
+        if not qa or dataset_config.get("fresh_only") and sid in USED:
             continue
         ids = [q["question_id"] for q in qa]
         data.append({

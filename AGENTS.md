@@ -8,11 +8,9 @@
 2. `python -m pytest -q tests` 必须全部通过再往下走
 3. 向用户要：对话模型和向量模型的名称、接口地址、向量维度，以及密钥放在哪个环境变量。不要自己猜
 4. 跑 `python -m experiments.run --plan main --check ...`，每一项都是 `[ok]` 再往下。有 `[x]` 就按提示改参数或服务，不要用 `--skip-check` 绕过
-5. 用 `--limit 50` 试跑，看 `run.log` 和 `python -m experiments.summarize`，确认失败数和看不出答案的题数接近 0
-6. 确认汇总表最后一列写着"完整"，或者只差"只完成 50/720 题"和"还没有原方法可比"
-7. 跑 `--plan pilot --data memorytrap --limit 120` 和 `--plan pilot --data grid --limit 72`，把表给用户看，等用户确认这个模型合适
-8. 按 README 第三步半跑 `original_trap` 和 `check_loss`，把表给用户看。过宽以 `original_trap` 为准
-9. 用户同意后再跑完整的 `--plan pilot`。`--plan main` 花费大得多，先把 pilot 的表给用户看，等用户同意再跑
+5. 按 README 第二步到第四步跑正式验证，先只跑 Mem0。写记忆那一步结束后，看 `python -m experiments.summarize` 里"写入不完整"和"原方法写入坏回答"两列；有问题先用同一条命令重跑
+6. 动手考先加 `--limit 2` 试，看 "a door opens on ..." 那一行，再去掉 `--limit` 正式跑
+7. 把 `results/final/` 的表给用户看，等用户同意再跑其余五种方法
 
 命令都在仓库根目录执行。长任务放进 tmux 或 nohup。
 
@@ -27,6 +25,7 @@
 
 ## 改代码
 
+- 机制 2026-12-29 已冻结（`authmem/door.py`）。用户同意之前不要再改
 - 我们的机制只在 `authmem/`。加新实现：在 `authmem/stages/` 对应文件里用 `@register(环节, 名字)` 登记，再新建 `experiments/variants/名字.yaml`。不要改掉已有的实现，它们是对照
 - 环节之间只传 `authmem/types.py` 里的类型
 - 尽量不动 MemoryData 原有代码；必须改时保持小改，并补进 `NOTICE`

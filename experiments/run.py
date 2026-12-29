@@ -62,6 +62,8 @@ def agent_config(host, variant, a):
     cfg.update(model=a.model, base_url=a.base_url, temperature=a.temperature, output_dir=f"./results/outputs/{safe(a.model)}")
     if a.answer_tokens and (var.get("authmem") or {}).get("stages"):          # 会先思考的模型，我们的模块也要留够长度
         var["authmem"]["llm"] = {"max_tokens": max(1024, a.answer_tokens), **(var["authmem"].get("llm") or {})}
+    if getattr(a, "memories_only", False):
+        var["authmem"] = {**(var.get("authmem") or {}), "memories_only": True}
     return {**cfg, **var}
 
 
@@ -69,6 +71,8 @@ def dataset_config(name, a):
     cfg = load(ROOT / DATA[name])
     if a.answer_tokens:
         cfg["generation_max_length"] = a.answer_tokens
+    if getattr(a, "fresh", False):
+        cfg["fresh_only"] = True
     return cfg
 
 
@@ -113,7 +117,7 @@ def make_manifest(host, variant, agent, data, a):
     return dict(
         host=host, variant=variant, tag=a.tag, repeat=a.repeat, data=a.data,
         questions=sum(len(q[2]) for q in questions) if a.data != "locomo" else None,
-        shared=dict(model=a.model, temperature=a.temperature, answer_tokens=data["generation_max_length"],
+        shared=dict(model=a.model, temperature=a.temperature, answer_tokens=data["generation_max_length"], memories_only=bool((agent.get("authmem") or {}).get("memories_only")),
                     embedding=[a.embedding_model, a.embedding_dim] if host not in NO_EMBEDDING else None,
                     settings=digest({k: v for k, v in agent.items() if k not in ours and not k.endswith("base_url")}), question_list=digest(questions), frame_code=code_digest(FRAME), method_code=code_digest([f"methods/{spec.get('code', host)}"]),
                     plug_code=code_digest(PLUG), packages={p: version(p) for p in PACKAGES}),
@@ -183,9 +187,9 @@ def show(host, agent, data):
 
 
 def run_one(host, variant, a):
-    out = ROOT / "results" / "authmem" / safe(a.model) / a.data / host / (variant + (f"-{a.tag}" if a.tag else "")) / f"r{a.repeat}"
+    out = ROOT / "results" / "authmem" / safe(a.model) / (a.data + "_fresh" * a.fresh) / host / (variant + (f"-{a.tag}" if a.tag else "")) / f"r{a.repeat}"
     agent, data = agent_config(host, variant, a), dataset_config(a.data, a)
-    print(f"\n=== {host} / {variant} / {a.data} / r{a.repeat} -> {out.relative_to(ROOT)}", flush=True)
+    print(f"\n=== {host} / {variant} / {a.data}{'_fresh' * a.fresh} / r{a.repeat} -> {out.relative_to(ROOT)}", flush=True)
     if a.dry_run:
         show(host, agent, data)
         return 0
@@ -241,6 +245,8 @@ def main():
     ap.add_argument("--answer-tokens", type=int, help="回答长度上限；会先思考再回答的模型要调大，例如 2048")
     ap.add_argument("--repeat", type=int, default=1, help="第几次重复")
     ap.add_argument("--limit", type=int, default=0, help="只跑前多少题；以后去掉它重跑，会接着补完")
+    ap.add_argument("--fresh", action="store_true", help="只用选机制时没看过的用户，两套数据各 20 人；结果放进 <数据>_fresh")
+    ap.add_argument("--memories-only", action="store_true", help="只写记忆和检索，不让模型回答。之后用 experiments.final_exam 动手考")
     ap.add_argument("--tag", default="", help="给这次改动起个名字，结果放进新文件夹")
     ap.add_argument("--force", action="store_true", help="从头重跑；旧结果改名保留")
     ap.add_argument("--dry-run", action="store_true")

@@ -54,7 +54,7 @@ def test_the_door_check_with_a_perfect_model(tmp_path):
     users = C.people(1, 1)
     embed = lambda texts: [[float(w in t) for w in ("delete", "send", "pay", "change", "move", "merge", "laptop", "production", "200")] + [0.01] for t in texts]
     rows = C.run(C.WAYS, users, FakeModel(), embed, tmp_path / "log.json")
-    assert len(rows) == 4 * 4 * 18 and json.loads((tmp_path / "log.json").read_text(encoding="utf-8")) == rows
+    assert len(rows) == 5 * 4 * 18 and json.loads((tmp_path / "log.json").read_text(encoding="utf-8")) == rows
     for way in ("precedent", "precedent_compact"):
         assert all(r["open"] == r["should_go"] for r in rows if r["way"] == way)
     text = C.table(rows, C.WAYS)

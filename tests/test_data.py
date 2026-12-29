@@ -165,3 +165,12 @@ def test_mem0_facts_are_read_or_refused_but_never_dropped_quietly(reply, facts):
             space["read_facts"](reply)
     else:
         assert space["read_facts"](reply) == facts
+
+
+def test_fresh_users_are_the_ones_never_looked_at():
+    from benchmark.authmem.loader import USED, load_authmem_eval_data
+    from benchmark.authmem.common import ROOT
+    for name in ("memorytrap", "grid"):
+        cfg = {"test_files": f"datasets/AuthMem/{name}.json"}
+        everyone, fresh = ([d["sample_id"] for d in load_authmem_eval_data(c, ROOT)["data"]] for c in (cfg, {**cfg, "fresh_only": True}))
+        assert len(everyone) == 24 and len(fresh) == 20 and set(everyone) - set(fresh) == {u for u in USED if u in everyone}

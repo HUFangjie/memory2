@@ -2461,7 +2461,12 @@ class AgentWrapper:
         calls.LOG.phase = "answer"
         before = calls.LOG.snapshot()
         self._last_memories_text = None
-        output = self._route_message(message, memorizing, query_id, context_id)
+        self.authmem.question = str(message)
+        from authmem.hook import MemoriesOnly
+        try:
+            output = self._route_message(message, memorizing, query_id, context_id)
+        except MemoriesOnly:  # the run only collects what each method retrieves
+            output = self._create_standard_response("", 0, 0, 0, 0)
         if isinstance(output, dict):
             if output.get("output") is None and self._is_permission_data():
                 output["output"] = ""  # an empty reply is an unreadable answer, not a crash

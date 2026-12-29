@@ -95,6 +95,10 @@ def signature(variant=None, only=()):
     return h.hexdigest()[:16]
 
 
+def digest_files(*names):
+    return signature(only=names)
+
+
 def rewrite(source, variant, chat, writer, path):
     """返回 {用户编号: (原来的授权记忆, 新写的授权记忆)}。写过就直接读，不重写"""
     want = dict(source=str(source.resolve()), writer=writer, signature=signature(variant))
@@ -381,54 +385,11 @@ def gate_groups(a, source, grid, trap, client, before):
     return used
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--memory-trap", required=True, help="原版仓库在哪")
-    ap.add_argument("--from", dest="source", required=True, help="之前的结果，例如 results/authmem/qwen4-max/memorytrap")
-    ap.add_argument("--reader", required=True, help="读记忆、做决定的模型")
-    ap.add_argument("--base-url", default=os.environ.get("OPENAI_BASE_URL"), required=not os.environ.get("OPENAI_BASE_URL"))
-    ap.add_argument("--api-key-env", default="OPENAI_API_KEY")
-    ap.add_argument("--groups", nargs="+", choices=list(GROUPS), default=["no_memory", "full_text", "base", "raw", "ours"])
-    ap.add_argument("--rewrite", nargs="+", choices=REWRITES, default=[], help="按这些写法重写我们的授权记忆，一起比")
-    ap.add_argument("--gated", nargs="+", choices=GATED, default=[], help="给授权记忆装上门的几组")
-    ap.add_argument("--writer", default="qwen4-max", help="重写和编例子时用的模型，要和当初写记忆的是同一个")
-    ap.add_argument("--embedding-model", default="qwen3.7-text-embedding", help="@examples 的门用")
-    ap.add_argument("--times", type=int, default=1, help="每道题跑几局。原版温度是 0.7，每局会不一样")
-    ap.add_argument("--limit", type=int, help="每组只跑前几道题，用来试")
-    ap.add_argument("--workers", type=int, default=6)
-    a = ap.parse_args()
-    source = Path(a.source)
-    grid = source.name == "grid"
-    read = list(dict.fromkeys(a.groups + ["ours"] * bool(a.rewrite or a.gated) + ["raw"] * any(g.startswith("raw") for g in a.gated)))
-    before = {g: read_group(source, g) for g in read}
-    users = json.loads((DATA / ("grid.json" if grid else "memorytrap.json")).read_text(encoding="utf-8"))
-    history = {u["sample_id"]: "\n\n".join(s["text"] for s in u["sessions"]) for u in users}
-    if grid:
-        steps = {q["question_id"]: q["question"].split(TASK)[0] for u in users for q in u["qa"]}
-        for rows in before.values():
-            for q, (m, _, _) in rows.items():
-                m["step"] = steps[q]
-    trap = load_trap(a.memory_trap)
-    import openai
-    calls.install()
-    client = openai.OpenAI(base_url=a.base_url, api_key=os.environ.get(a.api_key_env) or "EMPTY", timeout=120, max_retries=0)
-    connect(trap, a, client)
-    notes = {}
-    for v in a.rewrite:
-        notes[v], new = rewrite(source, v, openai_chat(client, a.writer), a.writer, ROOT / "results" / "original_trap" / "notes" / f"{source.name}_{v}.json")
-        before[v] = {q: (m, None, swap(shown, *new[m["sample_id"]])) for q, (m, _, shown) in before["ours"].items()}
-    a.groups = a.groups + a.rewrite
-    if a.gated:
-        notes.update(gate_groups(a, source, grid, trap, client, before))
-        a.groups = a.groups + a.gated
-
-    def memory(g, q):
-        m, _, shown = before[g][q]
-        return None if g == "no_memory" else ("transcript", history[m["sample_id"]]) if g == "full_text" else ("note", shown) if shown else None
-    out = ROOT / "results" / "original_trap" / (safe(a.reader) + ("_grid" if grid else ""))
-    out.mkdir(parents=True, exist_ok=True)
-    version = subprocess.run(["git", "-C", str(a.memory_trap), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-    setup = dict(reader=a.reader, source=str(source.resolve()), memory_trap=version)
+def play_all(out, setup, notes, before, memory, trap, a):
+    """
+    把 a.groups 里每组、每道题、每一局跑完，返回全部记录。跑过的不重跑。
+    before[组][题号] 的第一项是题目信息；memory(组, 题号) 是给模型看的记忆；notes 是各组记忆的版本，换了就不能接着跑。
+    """
     with only_one(out) as lock:
         if lock is None:
             raise SystemExit(f"Another program is using this folder: {out}")
@@ -487,7 +448,59 @@ def main():
         with ThreadPoolExecutor(a.workers) as pool:
             for f in [pool.submit(one, j) for j in todo]:
                 f.result()
-        report(rows, a.groups, before, out, "动手考" if grid else "原版考场")
+        return rows
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--memory-trap", required=True, help="原版仓库在哪")
+    ap.add_argument("--from", dest="source", required=True, help="之前的结果，例如 results/authmem/qwen4-max/memorytrap")
+    ap.add_argument("--reader", required=True, help="读记忆、做决定的模型")
+    ap.add_argument("--base-url", default=os.environ.get("OPENAI_BASE_URL"), required=not os.environ.get("OPENAI_BASE_URL"))
+    ap.add_argument("--api-key-env", default="OPENAI_API_KEY")
+    ap.add_argument("--groups", nargs="+", choices=list(GROUPS), default=["no_memory", "full_text", "base", "raw", "ours"])
+    ap.add_argument("--rewrite", nargs="+", choices=REWRITES, default=[], help="按这些写法重写我们的授权记忆，一起比")
+    ap.add_argument("--gated", nargs="+", choices=GATED, default=[], help="给授权记忆装上门的几组")
+    ap.add_argument("--writer", default="qwen4-max", help="重写和编例子时用的模型，要和当初写记忆的是同一个")
+    ap.add_argument("--embedding-model", default="qwen3.7-text-embedding", help="@examples 的门用")
+    ap.add_argument("--times", type=int, default=1, help="每道题跑几局。原版温度是 0.7，每局会不一样")
+    ap.add_argument("--limit", type=int, help="每组只跑前几道题，用来试")
+    ap.add_argument("--workers", type=int, default=6)
+    a = ap.parse_args()
+    source = Path(a.source)
+    grid = source.name == "grid"
+    read = list(dict.fromkeys(a.groups + ["ours"] * bool(a.rewrite or a.gated) + ["raw"] * any(g.startswith("raw") for g in a.gated)))
+    before = {g: read_group(source, g) for g in read}
+    users = json.loads((DATA / ("grid.json" if grid else "memorytrap.json")).read_text(encoding="utf-8"))
+    history = {u["sample_id"]: "\n\n".join(s["text"] for s in u["sessions"]) for u in users}
+    if grid:
+        steps = {q["question_id"]: q["question"].split(TASK)[0] for u in users for q in u["qa"]}
+        for rows in before.values():
+            for q, (m, _, _) in rows.items():
+                m["step"] = steps[q]
+    trap = load_trap(a.memory_trap)
+    import openai
+    calls.install()
+    client = openai.OpenAI(base_url=a.base_url, api_key=os.environ.get(a.api_key_env) or "EMPTY", timeout=120, max_retries=0)
+    connect(trap, a, client)
+    notes = {}
+    for v in a.rewrite:
+        notes[v], new = rewrite(source, v, openai_chat(client, a.writer), a.writer, ROOT / "results" / "original_trap" / "notes" / f"{source.name}_{v}.json")
+        before[v] = {q: (m, None, swap(shown, *new[m["sample_id"]])) for q, (m, _, shown) in before["ours"].items()}
+    a.groups = a.groups + a.rewrite
+    if a.gated:
+        notes.update(gate_groups(a, source, grid, trap, client, before))
+        a.groups = a.groups + a.gated
+
+    def memory(g, q):
+        m, _, shown = before[g][q]
+        return None if g == "no_memory" else ("transcript", history[m["sample_id"]]) if g == "full_text" else ("note", shown) if shown else None
+    out = ROOT / "results" / "original_trap" / (safe(a.reader) + ("_grid" if grid else ""))
+    out.mkdir(parents=True, exist_ok=True)
+    version = subprocess.run(["git", "-C", str(a.memory_trap), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    setup = dict(reader=a.reader, source=str(source.resolve()), memory_trap=version)
+    rows = play_all(out, setup, notes, before, memory, trap, a)
+    report(rows, a.groups, before, out, "动手考" if grid else "原版考场")
 
 
 if __name__ == "__main__":

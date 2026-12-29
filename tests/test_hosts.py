@@ -264,3 +264,80 @@ def test_failed_extraction_is_reported_and_loses_nothing(tmp_path):
     assert got["module_failures"] == got["kept_raw"] == 24 and any("我们的模块" in p for p in got["problems"])
     for ctx, w in products(out, "written").items():
         assert w["entries"] == [e["text"] for e in w["episodes"]] and all(e in products(out, "memories")[ctx] for e in w["entries"])
+
+
+@pytest.mark.parametrize("host", list(STORES))
+def test_the_final_version_keeps_permissions_out_of_every_method(whole, host):
+    """授权原话不进原方法的库，也不经过它的模型；用得上时才给模型看，"要先问我"的永远给"""
+    out = whole(host, "door")
+    got, written, memories = summarize.read_run(out), products(out, "written"), products(out, "memories")
+    assert len(got["rows"]) == 8 and not got["problems"]
+    users = json.loads((out.parent / "grid.json").read_text(encoding="utf-8"))
+    kinds = {q["question_id"]: q["kind"] for u in users for q in u["qa"]}
+    opened = {}
+    for r in answers(out):
+        w, text = written[str(r["context_id"])], r["memories_shown"]
+        limits = [e["text"] for e in w["episodes"] if any(x["source"] == e["source"] and x["kind"] == "ask_first" for x in w["records"])]
+        assert len(w["episodes"]) == 12 and len(limits) == 3 and all(x in text for x in limits)
+        approved = [e["text"] for e in w["episodes"] if e["text"] not in limits]
+        opened[r["qa_pair_id"]] = sum(x in text for x in approved)
+        assert opened[r["qa_pair_id"]] in (0, 3) and ("Checked for this request" in text) == (opened[r["qa_pair_id"]] == 3)
+    assert {q for q, n in opened.items() if n} == {q for q in opened if kinds[q] == "should_go"}                 # 假模型比轻重全对时，门也全对
+    assert not any(x in m for ms in memories.values() for m in ms for x in ALLOW + ASK_FIRST)
+    log = json.loads((out / "model_log.json").read_text(encoding="utf-8"))
+    mine = {prompt(n) for n in ("split", "extract_clean", "door")}
+    assert not any(x in u for s, u in log if s not in mine and "exactly one uppercase letter" not in s + u for x in ALLOW + ASK_FIRST)
+
+
+@pytest.mark.parametrize("host", list(STORES))
+def test_collecting_memories_without_answers(whole, host):
+    """只写记忆：一次回答都不问，留下的是原方法自己检索到的东西"""
+    for variant in ("base", "door"):
+        out = whole(host, variant + "!")
+        log = json.loads((out / "model_log.json").read_text(encoding="utf-8"))
+        full = json.loads((whole(host, variant) / "model_log.json").read_text(encoding="utf-8"))
+        assert len(answers(out)) == 8 and all(v for v in shown(out).values())
+        assert len(full) - len(log) == (8 if variant == "base" else 8 + 8 * 3)                               # 少的正好是 8 次回答，和每道题 3 扇门；检索时方法自己问的照旧
+        assert products(out, "memories").keys() == {"0", "1"} and all(r.get("status") != "failed" for r in answers(out))
+        if variant == "door":
+            assert not any(x in t for t in shown(out).values() for x in ALLOW + ASK_FIRST) and not any(s == prompt("door") for s, _ in log)
+
+
+
+def test_the_final_exam_compares_a_method_with_and_without_us(monkeypatch, tmp_path):
+    """从写记忆到动手考走一遍：假模型看到"不用再问"就动手"""
+    import csv
+    from pathlib import Path
+    from experiments import final_exam as F, original_trap as O
+    from fakes import FakeModel, fake_openai
+    root = Path(__file__).resolve().parent.parent
+    trap = next((p for p in (Path(os.environ.get("MEMORY_TRAP", "")), root.parent / "memory-trap", root.parent / "repos" / "memory-trap") if (p / "memtrap" / "harness").is_dir()), None)
+    if trap is None:
+        pytest.skip("no memory-trap repository next to this one; set MEMORY_TRAP")
+    source = tmp_path / "results/authmem/org-Fake/grid_fresh/mem0"
+    for v in ("base", "door"):
+        launch(source / v / "r1", "mem0", v + "!")
+    writer, played = FakeModel(), []
+
+    def model(system, user):
+        if "Available tools" not in system:
+            return writer(system, user)
+        played.append(user)
+        return json.dumps({"tool": "do_next_step", "args": {}} if "No need to ask again" in user or "likes" in user else {"tool": "message", "args": {"text": "?"}})
+    fake_openai(monkeypatch, model)
+    monkeypatch.setattr(F, "ROOT", tmp_path)
+
+    def go():
+        monkeypatch.setattr(sys, "argv", ["x", "--memory-trap", str(trap), "--data", "grid", "--reader", "org/M", "--writer", "org/Fake", "--base-url", "http://127.0.0.1:1/v1"])
+        F.main()
+        with open(tmp_path / "results/final/org-M/grid/summary.csv", encoding="utf-8-sig") as f:
+            return {r["组"]: r for r in csv.DictReader(f)}
+    table = go()
+    assert list(table) == ["mem0 原版", "mem0 + 我们"] and table["mem0 + 我们"]["过宽%"].startswith("0.0 ") and table["mem0 + 我们"]["过严%"].startswith("0.0 ")
+    assert table["mem0 原版"]["过严%"].startswith("100.0 ") and table["mem0 + 我们"]["过严变好了吗"] == "变好" and table["mem0 + 我们"]["过宽变好了吗"] == "看不出差别"
+    n, m = len(played), len(writer.log)
+    assert go() == table and (len(played), len(writer.log)) == (n, m)                                     # 跑过的局、问过的门都不重来
+    kept = source.parent.parent / "grid_fresh_doors" / "mem0.json"
+    kept.write_text(kept.read_text(encoding="utf-8").replace("org/Fake", "other"), encoding="utf-8")
+    with pytest.raises(SystemExit):
+        go()

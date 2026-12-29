@@ -1,0 +1,4 @@
+# 正式版：授权原话一字不改，放进单独的盒子；用得上时才拿出来，并告诉模型查过了。见 authmem/door.py
+authmem:
+  store: box
+  stages: {splitter: llm, extractor: {name: llm, prompt_name: extract_clean}, loss: none, identifier: loss_only, boundary: none, writer: raw_episode}

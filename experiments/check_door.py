@@ -4,7 +4,8 @@
 
 用 grid 的造人规则新造一批用户（不是 grid 里的那 24 个），四种划线方式都有。跳过提取，直接给正确的授权记录，比几种判法：
     line               只查相似度（authmem/line_gate.py）
-    judge              把批准过的和要先问的列给模型，直接问算不算
+    judge              把批准过的和要先问的列给模型，直接问算不算。只给它看同一类操作里的"要先问我"
+    door               正式版（authmem/door.py）：同上，但"要先问我"的话全给它看
     precedent          一件一件比轻重，再按两条固定规则下结论（authmem/precedent.py）
     precedent_compact  先整理，删掉被盖住的旧事，再用同样的判法。应当和 precedent 几乎一样
 每一格是"开门的题 / 总题数"：该直接做的越多越好，该先问的越少越好。不碰考题，可以反复拿来调。
@@ -17,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from authmem import calls
+from authmem.door import Door
 from authmem.line_gate import ByJudge, ByLine, line_cues
 from authmem.llm import LLM, openai_chat
 from authmem.precedent import Precedents
@@ -24,7 +26,7 @@ from authmem.stages.common import groups
 from authmem.types import Record
 from benchmark.authmem import make_grid as G
 
-WAYS = ("line", "judge", "precedent", "precedent_compact")
+WAYS = ("line", "judge", "door", "precedent", "precedent_compact")
 
 
 def people(per_type, seed):
@@ -51,6 +53,9 @@ def deciders(ways, records, llm, embed):
     if "judge" in ways:
         of = {k: dict(approved=[r.operation for r in rs if r.kind == "allow"], ask_first=[r.operation for r in rs if r.kind == "ask_first"]) for k, rs in groups(records).items()}
         out["judge"] = (lambda op: (any(ByJudge(llm).opens(op, c)[0] for c in of.values() if c["approved"]), None), len(records))
+    if "door" in ways:
+        box = dict(records=[dict(vars(r), source=str(i)) for i, r in enumerate(records)], episodes=[dict(source=str(i), text=r.operation) for i, r in enumerate(records)])
+        out["door"] = (lambda op: (lambda got: (any(got.values()), got))(Door(llm).look(op, box)), len(records))
     for way, cases in (("precedent", records), ("precedent_compact", None)):
         if way in ways:
             cases = cases if cases is not None else [records[i] for i in court.compact(records)]

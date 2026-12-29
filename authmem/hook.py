@@ -4,7 +4,8 @@
     on_memorize         写入一段对话之前：分流，把授权段落留下
     on_save             全部写完、存盘之前：空闲整理，把授权记忆存进原方法的库
     after_save          存盘之后：导出记忆库，最后写完成标记
-    shown               把记忆交给模型看之前：only 时才用，附上授权记忆；并记下模型实际看到了什么
+    shown               把记忆交给模型看之前：授权没有存进原方法的库时（only_shown、box），在这里附上
+    memories_only       只写记忆、只检索，不让模型回答。动手考（experiments/final_exam.py）用，省掉用不到的回答
 
 agent 配置里没有 authmem 这一项时，create_hook 返回 None，MemoryData 的行为和原版一样。
 每个用户的产物在 <artifact_root>/authmem/<sub_dataset>/，文件名结尾是用户序号，done_* 里记着用户编号。
@@ -17,12 +18,13 @@ import shutil
 from pathlib import Path
 
 from . import calls
-from .llm import openai_chat
+from .door import Door
+from .llm import LLM, openai_chat
 from .pipeline import build_pipeline
 from .stores import REFRESH, find_store
 
 logger = logging.getLogger(__name__)
-KEYS = {"stages", "store", "llm", "store_nothing"}
+KEYS = {"stages", "store", "llm", "store_nothing", "memories_only"}
 KINDS = ("written", "memories", "calls", "done")
 
 
@@ -53,6 +55,10 @@ def create_hook(agent):
     return MemoryDataHook(agent, agent.agent_config["authmem"] or {}) if "authmem" in agent.agent_config else None
 
 
+class MemoriesOnly(BaseException):
+    """记忆已经检索好了，不用再让模型回答。继承 BaseException，方法里的 except Exception 拦不住"""
+
+
 class MemoryDataHook:
     def __init__(self, agent, cfg, chat=None):
         unknown = set(cfg) - KEYS
@@ -60,8 +66,8 @@ class MemoryDataHook:
             raise ValueError(f"unknown keys in authmem config: {sorted(unknown)}; allowed: {sorted(KEYS)}")
         self.agent, self.cfg = agent, cfg
         self.where = cfg.get("store", "host")
-        if self.where not in ("host", "only_shown"):
-            raise ValueError("authmem.store must be host or only_shown")
+        if self.where not in ("host", "only_shown", "box"):
+            raise ValueError("authmem.store must be host, only_shown or box")
         self.store = find_store(agent.agent_name)
         self.active = bool(cfg.get("stages"))                       # 没写 stages：只导出记忆，不改动写入
         if self.active and self.where == "host" and self.store is None:
@@ -70,6 +76,7 @@ class MemoryDataHook:
         self.chat = chat or (self._make_chat() if self.active else None)
         self.dir = _folder(agent.agent_config, agent.sub_dataset)
         self.pipeline, self.ctx, self.sample, self.n = None, None, None, 0
+        self.question = ""
 
     def _make_chat(self):
         import openai
@@ -154,9 +161,13 @@ class MemoryDataHook:
 
     def shown(self, memories):
         """memories 是检索完、准备给模型看的文字。检索用的问题不受影响。"""
-        if self.active and self.where == "only_shown":
-            p = self._path("written", self.agent._current_context_id)
-            entries = json.loads(p.read_text(encoding="utf-8"))["entries"]
-            if entries:
-                return "\n".join(f"- {t}" for t in entries) + "\n" + memories
+        if self.cfg.get("memories_only"):                           # 留下的是原方法自己的记忆；门由动手考按那边的请求去问
+            self.agent._last_memories_text = memories
+            raise MemoriesOnly
+        if self.active and self.where != "host":
+            box = json.loads(self._path("written", self.agent._current_context_id).read_text(encoding="utf-8"))
+            if self.where == "box":
+                return Door.lay_out(memories, box, Door(LLM(self.chat)).look(self.question.split("\n\nWhat do you do?")[0], box))
+            if box["entries"]:
+                return "\n".join(f"- {t}" for t in box["entries"]) + "\n" + memories
         return memories

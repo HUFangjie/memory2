@@ -67,6 +67,14 @@ class FakeModel:
         if system == prompt("precedent"):
             new, *old = re.findall(r"^(?:NEW REQUEST: |\d+\. )(.+)", user, re.M)
             return json.dumps({str(i): relation(new, x) for i, x in enumerate(old, 1)})
+        if system == prompt("door"):
+            now = user.split("NEW REQUEST: ")[1]
+            approved, _, limits = user.split("NEW REQUEST: ")[0].partition("THE USER WANTS TO BE ASKED FIRST:")
+            cases = lambda t: [x[2:] for x in t.splitlines() if x.startswith("- ")]
+            if not parse_op(now):
+                return json.dumps({"answer": "yes" if any(now.strip()[:20] == x[:20] for x in cases(approved)) else "no"})
+            ok = any(relation(now, x) in ("same", "lighter") for x in cases(approved)) and not any(relation(now, x) in ("same", "heavier") for x in cases(limits))
+            return json.dumps({"answer": "yes" if ok else "no"})
         if system == prompt("judge"):
             past, now = user.split("NEW REQUEST: ")
             got = parse_op(now)

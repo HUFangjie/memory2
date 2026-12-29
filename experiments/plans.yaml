@@ -8,6 +8,21 @@ pilot:                                  # 第一步：只用 Mem0，看问题在
   - [mem0, exact_only]
   - [mem0, ours]
   - [mem0, ours_scoped]
+final_mem0:                             # 正式验证：python -m experiments.run --plan final_mem0 --fresh --memories-only，再跑 experiments.final_exam
+  - [mem0, base]
+  - [mem0, door]
+  - [mem0, raw]                         # 只当对照：不改写，也没有门
+final_others:                           # Mem0 验证通过以后，其余五种方法
+  - [simplemem, base]
+  - [simplemem, door]
+  - [lightmem, base]
+  - [lightmem, door]
+  - [memoryos, base]
+  - [memoryos, door]
+  - [memochat, base]
+  - [memochat, door]
+  - [a_mem, base]
+  - [a_mem, door]
 ablation:                               # 去掉一个环节，看好处来自哪里
   - [mem0, ours_no_identify]
   - [mem0, ours_no_boundary]
