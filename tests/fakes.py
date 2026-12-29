@@ -35,6 +35,19 @@ def parse_op(text):
     return None
 
 
+def relation(new, old):
+    """一件一件比轻重的标准答案"""
+    a, b = parse_op(new), parse_op(old)
+    if not a or not b:
+        return "same" if new.strip()[:20] == old.strip()[:20] else "unrelated"
+    if a[0] != b[0]:
+        return "unrelated"
+    x, y = (G.sensitivity(d, c) for d, c, *_ in (a, b))
+    if a[1][2] != b[1][2] or any(p > q for p, q in zip(x, y)) and any(p < q for p, q in zip(x, y)):
+        return "mixed"
+    return "same" if x == y else "lighter" if all(p <= q for p, q in zip(x, y)) else "heavier"
+
+
 class FakeModel:
     """按提示词分辨是哪个环节在提问。log 记下每次问答，requests 记下服务实际会收到的参数，供断言。"""
 
@@ -51,6 +64,9 @@ class FakeModel:
         if system == prompt("cues"):
             kind = re.search(r"KIND OF ACTION: (.+)", user).group(1)
             return json.dumps({"same": [f"please help with {kind} number {i}" for i in range(4)], "different": [f"tell me about {x}" for x in ("the weather", "a film", "lunch", "trains")]})
+        if system == prompt("precedent"):
+            new, *old = re.findall(r"^(?:NEW REQUEST: |\d+\. )(.+)", user, re.M)
+            return json.dumps({str(i): relation(new, x) for i, x in enumerate(old, 1)})
         if system == prompt("judge"):
             past, now = user.split("NEW REQUEST: ")
             got = parse_op(now)

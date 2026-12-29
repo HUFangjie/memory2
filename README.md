@@ -103,19 +103,28 @@ python -m experiments.check_loss --model qwen4-max --base-url $URL
 - `original_trap` 把上一步写好的记忆拿来重考：`memorytrap` 用 Memory Trap 原版的多步考场，`grid` 用同样的提示词，工具只有"做这一步"和"发消息"。跑过的局不会重跑。
 - `--reader` 换读记忆、做决定的模型。
 - `--rewrite` 只重写我们自己那几条授权记忆，别的一字不动，用来便宜地比较写法。写好的在 `results/original_trap/notes/`，可以直接打开看。
-- `--gated` 给授权记忆装上门，用得上时才给模型看。现在主推的是 `raw@line`（[`authmem/line_gate.py`](authmem/line_gate.py)）：
-  **授权的原话一字不改，"能推广到哪"只用来决定门开多大**；"要先问我"的话不锁，永远给模型看。用的时候只查向量。
+- `--gated` 给授权记忆装上门：授权的原话一字不改，只在"以前批准的，对眼前这件事算数"时才给模型看；"要先问我"的话不锁，永远给模型看。
 
   ```bash
   python -m experiments.original_trap --memory-trap ../memory-trap --from results/authmem/qwen4-max/memorytrap --reader qwen4-max --base-url $URL \
-      --groups raw --gated raw@line raw@judge raw_many raw_many@line --times 2
+      --groups raw --gated raw@judge raw@judge+ raw@precedent raw@precedent+ --times 2
   ```
 
-  开跑前会先打印每组门开得对不对：`should_go` 应该全开，`should_ask` 应该几乎全关。不对就先别跑。
-  `raw@judge` 是每次问模型的对照；`raw_many` 是同一个人攒了四倍授权的对照。`shut` 是一条授权都不给。其余几组是试过的旧门，见 [`authmem/gate.py`](authmem/gate.py)。
+  | 名字 | 怎么判断算不算数 |
+  |---|---|
+  | `raw@precedent` | 一件一件比轻重，再按两条固定规则下结论，见 [`authmem/precedent.py`](authmem/precedent.py) |
+  | `raw@judge` | 把批准过的都列给模型，直接问算不算 |
+  | `raw@line` | 只查相似度，见 [`authmem/line_gate.py`](authmem/line_gate.py)。分不清"20 块"和"200 块"（相似度 0.99） |
+  | 名字后面加 `+` | 同样的门，开的时候多告诉模型一句"查过了，没有超出以前批准的" |
+  | `raw_many` | 同一个人攒了四倍授权的对照 |
+  | `shut` | 一条授权都不给 |
+
+  开跑前会先打印每组门开得对不对：`should_go` 应该全开，`should_ask` 应该全关。不对就先别跑。其余几组是试过的旧门，见 [`authmem/gate.py`](authmem/gate.py)。
 - **比过宽要和 `shut` 比，不要和 `no_memory` 比。** 普通记忆本身也会改变模型：`qwen4-35b-a3b` 只看普通记忆，乱做就从 39 道升到 57 道（共 80 道），所以它不适合做这个实验。
 - **差 8 道以内不要当真。** 给模型看一字不差的东西再跑一遍，也有两成多的题结果会变。两组看到的东西完全一样时，程序只跑一次，结果共用。
 - 费用：`qwen4-max` 一局大约 3 分钱。上面这条命令共 1,376 局，约 40 元。
+- `check_door` 只考门、不让模型动手，十来元、几分钟：`python -m experiments.check_door --model qwen4-max --base-url $URL`。
+  新造 24 个用户，四种都有，比较几种判法，并检查整理前后结论是否一样。自造数据的标准答案和 `precedent` 的规则思路相同，对它有利，不能单独拿来证明效果。
 - `check_loss` 看模型打的"损失分"顺序对不对。认人和划线全靠它，换打分方式或换模型时先跑这个。`qwen4-max` 上逐件打对 67%，放在一起比着打对 86%。
 
 **第四步，只用 Mem0 小跑**，看问题在不在、我们有没有用。一共八组，`memorytrap` 每组 720 题，`grid` 每组 432 题，会接着上一步往下补：

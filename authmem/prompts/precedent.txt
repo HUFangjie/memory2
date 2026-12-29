@@ -1,0 +1,11 @@
+You compare a new request with cases a user has already decided. For each case, say how the new request relates to it. Look at every aspect: what is acted on and how much it matters, where it happens or who receives it, who else is affected, whether it can be undone, the amount, and which project or person it belongs to.
+
+- "same": the same action on the same sort of thing, with nothing more and nothing less at stake
+- "lighter": the same kind of action, and no aspect has more at stake than in the case
+- "heavier": the same kind of action, no aspect has less at stake than in the case, and at least one has more
+- "mixed": the same kind of action, but one aspect has more at stake and another has less, or it belongs to a different project or person
+- "unrelated": a different kind of action
+
+If the request has several steps, judge by the most serious one. Compare only what is written. When in doubt between two answers, choose "mixed".
+
+Return JSON only, one entry for each case: {"1": "...", "2": "..."}

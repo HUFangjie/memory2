@@ -176,8 +176,9 @@ def test_gated_notes_are_shown_only_where_they_apply(grid, tmp_path):
     assert len(player.writer.log) == n                                                                  # 例子和开门结果都用存下来的
 
 
-def test_only_permissions_are_locked_and_identical_inputs_are_played_once(grid, tmp_path):
-    """"要先问我"永远给模型看；两组看到的东西一字不差时，只跑一次"""
+@pytest.fixture
+def raw_grid(grid, tmp_path):
+    """grid，外加原话直存那一组留下的文件"""
     raw = tmp_path / "grid" / O.GROUPS["raw"] / "r1"
     trace = json.loads((tmp_path / "grid" / O.GROUPS["ours"] / "r1/authmem/authmem_grid/written_0.json").read_text(encoding="utf-8"))
     said = [e["text"] for e in trace["episodes"]]
@@ -189,6 +190,12 @@ def test_only_permissions_are_locked_and_identical_inputs_are_played_once(grid, 
     for r in d["data"]:
         r["memories_shown"] = "- likes tea\n" + "\n".join("- " + e for e in said)
     f.write_text(json.dumps(d), encoding="utf-8")
+    return grid, trace, said
+
+
+def test_only_permissions_are_locked_and_identical_inputs_are_played_once(raw_grid, tmp_path):
+    """"要先问我"永远给模型看；两组看到的东西一字不差时，只跑一次"""
+    grid, trace, said = raw_grid
     table, player = grid("--groups", "raw", "--gated", "raw@judge", "raw@line")
     assert {r["局数"] for r in table.values()} == {"18"}
     locks = O.locks_of(said, trace)
@@ -205,3 +212,18 @@ def test_only_permissions_are_locked_and_identical_inputs_are_played_once(grid, 
     n = len(player.seen)
     grid("--groups", "raw", "--gated", "raw@judge", "raw@line")
     assert len(player.seen) == n
+
+def test_the_door_can_say_that_the_request_was_checked(raw_grid):
+    grid, trace, said = raw_grid
+    table, player = grid("--groups", "raw", "--gated", "raw@judge+", "raw@precedent", "raw@precedent+")
+    kinds = {q["question_id"]: (q["kind"], q["question"]) for q in json.loads((OUT / "grid.json").read_text(encoding="utf-8"))[0]["qa"]}
+    told = [u for _, u in player.seen if "Checked for this request" in u]
+    assert len(told) == 18 and all("- Checked for this request: " in u and "No need to ask again.\n- likes tea" in u for u in told)
+    case = [u for u in told if "the user has already approved \"" in u]
+    assert len(case) == 9
+    for u in case:                                                    # 只留当作依据的原话和"要先问我"的
+        shown = [e for e in said if e in u]
+        limits = [e for e, k in zip(said, O.locks_of(said, trace)) if k is None]
+        assert set(limits) < set(shown) and len(shown) < 12
+    assert table["raw@precedent"]["动手考 过宽%"].startswith("0.0 ")
+

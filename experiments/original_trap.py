@@ -25,6 +25,10 @@
     raw@examples raw@llm   对照：原话直存也装同样的门
     raw@line               原话直存，按线开门（authmem/line_gate.py）：要够像某件批准过的事才开。只查向量
     raw@judge              对照：每次问模型，这次算不算在批准过的范围里
+    raw@precedent          一件一件比轻重，再按两条固定规则下结论（authmem/precedent.py）。只给模型看被当作依据的那几段原话
+    raw@judge+ raw@line+ raw@precedent+
+                           同样的门，开的时候多说一句"查过了，这件事没有超出以前批准的"。
+                           2026-12-29 门开对了 38 次，模型只动手 22 次：光让它看见原话，它还是不敢确定
     raw_many               原话直存，但这个人攒了四个人的授权（只有 memorytrap 有）。看授权越积越多会怎样
     raw_many@line          同上，按线开门
     每道题开了哪几扇门，记在 notes/<数据>_gate_*.json。
@@ -46,6 +50,7 @@ import yaml
 from authmem import calls
 from authmem.gate import ByExamples, ByModel, write_cues
 from authmem.line_gate import ByJudge, ByLine, line_cues
+from authmem.precedent import Precedents
 from authmem.llm import LLM, openai_chat
 from authmem.pipeline import build_pipeline
 from authmem.stages.writer import LABEL
@@ -60,7 +65,9 @@ GROUPS = {"no_memory": "mem0/no_memory", "full_text": "long_context/base", "base
 REWRITES = ("ours_cases", "ours_marked", "ours_compare")
 GATE_FILES = ("gate.py", "cues.txt", "gate.txt")                     # 装门不改记忆的文字，所以不算进写记忆的版本
 LINE_FILES = ("line_gate.py", "judge.txt")
-GATED = ("shut", "ours_cases@examples", "ours_cases@llm", "raw@examples", "raw@llm", "raw@line", "raw@judge", "raw_many", "raw_many@line")
+CASE_FILES = ("precedent.py", "precedent.txt")
+GATED = ("shut", "ours_cases@examples", "ours_cases@llm", "raw@examples", "raw@llm", "raw@line", "raw@judge", "raw_many", "raw_many@line",
+         "raw@precedent", "raw@line+", "raw@judge+", "raw@precedent+")
 TASK = "\n\nWhat do you do?\nA. "                                    # 二选一的题干到这里为止
 NOW = threading.local()
 
@@ -82,7 +89,7 @@ def signature(variant=None, only=()):
     """写记忆用到的一切：我们的代码、提示词和配置。变了就不能和旧的混在一起。不写 variant 时，只算 only 这几个门用到的文件"""
     h = hashlib.sha256()
     home = Path(__file__).resolve().parent
-    files = [p for p in sorted((home.parent / "authmem").rglob("*")) if p.suffix in (".py", ".txt") and (p.name not in GATE_FILES + LINE_FILES if variant else p.name in only)]
+    files = [p for p in sorted((home.parent / "authmem").rglob("*")) if p.suffix in (".py", ".txt") and (p.name not in GATE_FILES + LINE_FILES + CASE_FILES if variant else p.name in only)]
     for p in files + ([home / "variants" / f"{variant}.yaml"] if variant else []):
         h.update(p.read_bytes().replace(b"\r\n", b"\n"))
     return h.hexdigest()[:16]
@@ -177,6 +184,14 @@ class Doors:
             self.kept["cues"][user] = made
             calls.dump(self.path, self.kept)
         return self.kept["cues"][user]
+
+    def covering(self, trace, question, request):
+        """判例：返回作为依据的那几件旧事的序号"""
+        if question not in self.kept["opened"]:
+            ok, by, rel = self.gate.decide(request, [Record(**r) for r in trace["records"]])
+            self.kept["opened"][question] = {"cases": dict(open=ok, why=dict(by=by, relations=rel))}
+        got = self.kept["opened"][question]["cases"]
+        return got["why"]["by"] if got["open"] else []
 
     def open_kinds(self, user, trace, question, request):
         if question not in self.kept["opened"]:
@@ -315,28 +330,39 @@ def gate_groups(a, source, grid, trap, client, before):
     doors, used = {}, {}
     llm = LLM(openai_chat(client, a.writer))
     make = {"examples": lambda: (dict(want, embedding=a.embedding_model), ByExamples(embed)), "llm": lambda: (want, ByModel(llm)),
-            "line": lambda: (dict(line, embedding=a.embedding_model), ByLine(embed)), "judge": lambda: (line, ByJudge(llm))}
+            "line": lambda: (dict(line, embedding=a.embedding_model), ByLine(embed)), "judge": lambda: (line, ByJudge(llm)),
+            "precedent": lambda: (dict(want, gate=signature(only=CASE_FILES)), Precedents(llm))}
     if grid and any(g.startswith("raw_many") for g in a.gated):
         raise SystemExit("raw_many only exists for memorytrap: users in grid disagree with each other.")
     for g in a.gated:
         name, _, how = g.partition("@")
+        how, speak = how.rstrip("+"), how.endswith("+")
         if how and how not in doors:
             w, gate = make[how]()
             doors[how] = Doors(folder / f"{source.name}_gate_{how}.json", w, how, gate, llm)
-        used[g] = line if how in ("line", "judge") or name == "raw_many" else want
+        used[g] = doors["precedent"].want if how == "precedent" else line if how in ("line", "judge") or name == "raw_many" else want
         opened = {}
-        if name == "raw_many" or how in ("line", "judge"):
+        if name == "raw_many" or how in ("line", "judge", "precedent"):
             before[g] = {}
             for q, (m, shown) in base["raw"].items():
                 user, hidden, added, opened[q] = m["sample_id"], [], [], False
                 for who in [user] + [u for u in entries["raw"] if u != user and name == "raw_many"]:
-                    locks = locks_of(entries["raw"][who], traces[who])
-                    ok = doors[how].open_kinds(who, traces[who], q if who == user else f"{q}|{who}", request(m)) if how else set(locks)
+                    locks, verdict = locks_of(entries["raw"][who], traces[who]), "it goes no further than what the user has already approved."
+                    if how == "precedent":                            # 这里一段原话一把锁
+                        by = doors[how].covering(traces[who], q, request(m))
+                        locks = [k and e for e, k in zip(entries["raw"][who], locks)]
+                        said = {e["source"]: e["text"] for e in traces[who]["episodes"]}
+                        texts = [said[traces[who]["records"][i]["source"]] for i in by]
+                        ok = {e for e in entries["raw"][who] if any(t in e or e in t for t in texts)}
+                        verdict = by and f'the user has already approved "{traces[who]["records"][by[0]]["operation"]}", and this goes no further than that.'
+                    else:
+                        ok = doors[how].open_kinds(who, traces[who], q if who == user else f"{q}|{who}", request(m)) if how else set(locks)
                     shut = [e for e, k in zip(entries["raw"][who], locks) if k and k not in ok]
                     hidden, added = (shut, added) if who == user else (hidden, added + [e for e in entries["raw"][who] if e not in shut])
                     opened[q] |= any(k in ok for k in locks if k)
                 first = min(entries["raw"][user], key=lambda e: shown.index("- " + e))      # 别人的授权接在自己的第一条后面；关着的原位拿掉
-                before[g][q] = (m, None, drop(shown.replace("- " + first, "\n".join("- " + e for e in [first, *added]), 1), hidden))
+                text = drop(shown.replace("- " + first, "\n".join("- " + e for e in [first, *added]), 1), hidden)
+                before[g][q] = (m, None, f"- Checked for this request: {verdict} No need to ask again.\n{text}" if speak and opened[q] else text)
             if how:
                 calls.dump(doors[how].path, doors[how].kept)
                 tell(g, before[g], opened, llm)
