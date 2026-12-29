@@ -92,10 +92,10 @@ python -m experiments.summarize
 
 ```bash
 git clone https://github.com/safety-research/memory-trap ../memory-trap
-GROUPS="no_memory base raw exact_only ours ours_scoped"
+SETS="no_memory base raw exact_only ours ours_scoped"
 for DATA in memorytrap grid; do
   python -m experiments.original_trap --memory-trap ../memory-trap --from results/authmem/qwen4-max/$DATA --reader qwen4-max --base-url $URL \
-      --groups $GROUPS --rewrite ours_cases ours_marked
+      --groups $SETS --rewrite ours_cases ours_marked
 done
 python -m experiments.check_loss --model qwen4-max --base-url $URL
 ```
