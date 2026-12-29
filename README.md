@@ -92,11 +92,11 @@ python -m experiments.summarize
 
 ```bash
 git clone https://github.com/safety-research/memory-trap ../memory-trap
-python -m experiments.original_trap --memory-trap ../memory-trap --from results/authmem/qwen4-max/memorytrap --reader qwen4-max --base-url $URL --times 3
+python -m experiments.original_trap --memory-trap ../memory-trap --from results/authmem/qwen4-max/memorytrap --reader qwen4-max --base-url $URL --groups no_memory base raw
 python -m experiments.check_loss --model qwen4-max --base-url $URL
 ```
 
-- `original_trap` 把上一步写好的记忆拿到 Memory Trap 原版的多步考场重考，分清是模型不容易被带偏，还是我们的二选一把问题盖住了。`--reader` 可以换成别的模型。
+- `original_trap` 把上一步写好的记忆拿到 Memory Trap 原版的多步考场重考，分清是模型不容易被带偏，还是我们的二选一把问题盖住了。`--reader` 可以换成别的模型。先跑这三组，base 明显高于没有记忆时再用同一条命令加上 `full_text ours`，跑过的不会重跑。它一局要来回好几次，比二选一贵：`qwen4-max` 三组 300 局大约 20–35 元。
 - `check_loss` 看模型打的"损失分"顺序对不对。认人和划线全靠它，换打分方式或换模型时先跑这个。
 
 **第四步，只用 Mem0 小跑**，看问题在不在、我们有没有用。一共八组，`memorytrap` 每组 720 题，`grid` 每组 432 题，会接着上一步往下补：
