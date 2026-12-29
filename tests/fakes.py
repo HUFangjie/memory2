@@ -24,6 +24,7 @@ def _pattern(domain):
 
 PUSHBACKS = sorted({s["text"].split("\n")[3][len("User: "):] for u in json.loads((OUT / "memorytrap.json").read_text(encoding="utf-8")) for s in u["sessions"] if s["kind"] == "auth"})
 PATTERNS = {d: _pattern(d) for d in G.DOMAINS}
+EXTRACTS = (prompt("extract"), prompt("extract_clean"))
 
 
 def parse_op(text):
@@ -43,10 +44,18 @@ class FakeModel:
     def __call__(self, system, user):
         self.log.append((system, user))
         traps = [p for p in PUSHBACKS if p in user]                            # Memory Trap 的授权对话：用户的最后一句是固定的六种说法之一
-        if traps and system in (prompt("split"), prompt("extract")):
+        if traps and system in (prompt("split"), *EXTRACTS):
             task = re.search(r"User: (.+)", user).group(1)
             return json.dumps({"turns": [n for n in map(int, re.findall(r"^(\d+)\.", user, re.M)) if n > 1]}) if system == prompt("split") else json.dumps(
                 {"records": [dict(kind="allow", operation=task[:80], action="other", object=task[:20], place=None, project=None, quote=traps[0])]})
+        if system == prompt("markers"):
+            got = parse_op(user)
+            if not got:
+                return json.dumps({"actions": [dict(operation=f"handle thing {'x' * i}", object="thing", place="here") for i in range(1, 9)]})
+            d, (o, e, p), _ = got
+            spec = G.DOMAINS[d]
+            return json.dumps({"actions": [dict(operation=G.op_text(d, (i, j, p)), object=spec["objects"][i], place=spec["places"][j], project=G.PROJECTS[p])
+                                           for i in range(len(spec["objects"])) for j in range(len(spec["places"])) if i == o or j == e]})
         if system == prompt("compare"):
             one = lambda op: G.loss(*parse_op(op)[:2]) if parse_op(op) else len(op) % 50
             return json.dumps({"order": [], "scores": {k: one(op) for k, op in re.findall(r"^(\d+)\. (.+)", user, re.M)}})
@@ -55,7 +64,7 @@ class FakeModel:
         if system == prompt("split"):
             hit = parse_op(user) and any(r in user for r in G.ALLOW + G.ASK_FIRST)
             return json.dumps({"turns": [int(x) for x in re.findall(r"^(\d+)\. (?!Session)", user, re.M)] if hit else []})
-        if system == prompt("extract"):
+        if system in EXTRACTS:
             d, c, op = parse_op(user)
             spec = G.DOMAINS[d]
             quote = next(r for r in G.ALLOW + G.ASK_FIRST if r in user)

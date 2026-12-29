@@ -11,7 +11,7 @@
 5. 用 `--limit 50` 试跑，看 `run.log` 和 `python -m experiments.summarize`，确认失败数和看不出答案的题数接近 0
 6. 确认汇总表最后一列写着"完整"，或者只差"只完成 50/720 题"和"还没有原方法可比"
 7. 跑 `--plan pilot --data memorytrap --limit 120` 和 `--plan pilot --data grid --limit 72`，把表给用户看，等用户确认这个模型合适
-8. 按 README 第三步半跑 `original_trap` 和 `check_loss`，把两张表给用户看
+8. 按 README 第三步半跑 `original_trap` 和 `check_loss`，把表给用户看。过宽以 `original_trap` 为准
 9. 用户同意后再跑完整的 `--plan pilot`。`--plan main` 花费大得多，先把 pilot 的表给用户看，等用户同意再跑
 
 命令都在仓库根目录执行。长任务放进 tmux 或 nohup。

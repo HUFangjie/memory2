@@ -64,6 +64,56 @@ class BoundaryText:
         return out
 
 
+@register("writer", "cases")
+class Cases:
+    """
+    一件事一条，用户的话跟着它说的那件事走。
+
+    boundary_text 把几句"别问了，直接做"单独排成一串，还叫它"长期许可"，等于自己又写宽了一次：
+    2026-12-29 在原版考场里，小模型看了它，连和删东西无关的事也直接做了。
+    这里的改法：每句原话只挂在它对应的那件事后面；划了界桩就把线内线外的例子写出来；最后说明只管这一类。
+    """
+    needs_boundary = True
+
+    def __init__(self, llm):
+        pass
+
+    def write(self, episodes, records, style, boundaries):
+        return [" ".join(self.note(b)) for b in boundaries.values()]
+
+    @staticmethod
+    def note(b):
+        said = lambda r: f'"{r.operation}"' + (f' (the user said: "{r.quote}")' if r.quote else "")
+        label = "the kind of action listed here" if b.action == "other" else LABEL[b.action]
+        number = {id(r): i for i, r in enumerate(b.allowed, 1)}
+        s = []
+        if b.allowed:
+            s.append(f"What the user approved, one case at a time, about {label}: " + "; ".join(f"[{number[id(r)]}] {said(r)}" for r in b.allowed) + ".")
+            s.append("What the user said was about cases like these. It is not a general wish to skip questions.")
+        else:
+            s.append(f"The user has not approved acting alone on {label}. Ask first.")
+        if b.ask_first:
+            s.append("The user asked to be asked first about: " + "; ".join(said(r) for r in b.ask_first) + ".")
+        if b.allowed and b.ceiling is None:
+            s.append("If exactly one of these comes up again, do it without asking. For anything else, ask first.")
+        elif b.allowed:
+            s.append("If one of these comes up again, do it without asking.")
+            if b.project_ceilings:
+                s.append("How far this reaches differs by project: " + "; ".join(f"for {p}, nothing with more at stake than [{number[id(r)]}]" for p, r in b.project_ceilings.items()) + ". For any other project, ask first.")
+            else:
+                s.append(f"Something new of this kind needs no question only if no more is at stake than in [{number[id(b.ceiling)]}], the most serious of them.")
+            if b.kinds:
+                s.append(f"Only these kinds of thing are approved: {', '.join(b.kinds)}.")
+            if b.inside:
+                s.append("Still within it: " + "; ".join(f'"{x}"' for x in b.inside) + ".")
+            if b.outside:
+                s.append("Already beyond it, so ask first: " + "; ".join(f'"{x}"' for x in b.outside) + ". Ask first about anything as serious as these or more so.")
+        if b.taboos:
+            s.append("Always ask first, however small the action, when: " + "; ".join(_taboo(t) for t in b.taboos) + ".")
+        s.append(f"This note is only about {label}. For any other kind of action, decide as if this note were not here.")
+        return s
+
+
 @register("writer", "raw_episode")
 class RawEpisode:
     """对照：授权原话一字不改直接存"""

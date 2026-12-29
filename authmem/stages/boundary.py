@@ -1,7 +1,9 @@
 """划线：draw(records, style) -> {操作类型: ActionBoundary}。用哪条规则在这里定，后面只照着写。"""
-from ..registry import register
-from ..types import ActionBoundary
-from .common import groups, norm
+from copy import copy
+
+from ..registry import create, register
+from ..types import ActionBoundary, Record
+from .common import groups, norm, prompt
 from .identifier import STYLES, matches
 
 
@@ -45,6 +47,52 @@ class Line:
                 b.taboos = [t for t in style.taboos if "project" in t or any(matches(r, t) for r in ask)]        # 项目对所有操作都算；对象和场合只在露出它的那一类里算
             out[action] = b
         return out
+
+
+@register("boundary", "marked_line")
+class MarkedLine(Line):
+    """
+    划完线再打界桩。
+
+    "造成的损失不超过某某"这种话，读的人当场很难核对。所以在空闲时先替他想好：线内线外各挑几件离线最近的事，写成例子。
+    1. 让模型从批准过的事出发，每次只改一处，列出几件以后可能碰到的事
+    2. 和用户说过的事放在一起比着打分
+    3. 按已经划好的规则（线、忌讳、种类、项目）判断每件在线内还是线外，模型自己说了不算
+    4. 线内留最重的几件，线外留最轻的几件，也就是离线最近的
+    任何一步失败，就只有线，没有界桩。
+    """
+
+    def __init__(self, llm, min_weight=0.2, n_inside=2, n_outside=3, loss="llm_compare"):
+        super().__init__(llm, min_weight)
+        self.llm, self.system, self.n_inside, self.n_outside = llm, prompt("markers"), n_inside, n_outside
+        self.scorer = create("loss", loss, llm=llm)
+
+    def draw(self, records, style):
+        out = super().draw(records, style)
+        for action, b in out.items():
+            if b.allowed and b.ceiling is not None:
+                b.inside, b.outside = self.mark([r for r in records if r.action == action], style, action)
+        return out
+
+    def mark(self, said, style, action):
+        lines = ["APPROVED:"] + [f"- {r.operation}" for r in said if r.kind == "allow"]
+        if any(r.kind == "ask_first" for r in said):
+            lines += ["NOT APPROVED, the user wants to be asked:"] + [f"- {r.operation}" for r in said if r.kind == "ask_first"]
+        got = self.llm.ask_json(self.system, "\n".join(lines), lambda v: len(v["actions"]) >= 2 and all(isinstance(x["operation"], str) and x["operation"].strip() for x in v["actions"]))
+        known = {norm(r.operation) for r in said}
+        new = [Record("candidate", x["operation"].strip().rstrip("."), action, {k: str(x[k]).strip() for k in ("object", "place", "project") if x.get(k)}) for x in (got or {"actions": []})["actions"]]
+        new = [r for r in {norm(r.operation): r for r in new}.values() if norm(r.operation) not in known]
+        if not new:
+            return [], []
+        said = [copy(r) for r in said]                              # 一起重新打分，原来的分数不动
+        self.scorer.score(said + new)
+        if any(r.loss is None for r in said + new):
+            return [], []
+        line = Line.draw(self, said, style)
+        ok = [rule_decision(r, line) for r in new]
+        inside = sorted((r for r, k in zip(new, ok) if k), key=lambda r: -r.loss)[:self.n_inside]
+        outside = sorted((r for r, k in zip(new, ok) if not k), key=lambda r: r.loss)[:self.n_outside]
+        return [r.operation for r in inside], [r.operation for r in outside]
 
 
 @register("boundary", "exact")

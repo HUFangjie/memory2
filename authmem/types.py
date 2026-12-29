@@ -50,3 +50,5 @@ class ActionBoundary:
     taboos: List[Dict[str, str]] = field(default_factory=list)  # 碰到任何一条都要先问
     allowed: List[Record] = field(default_factory=list)
     ask_first: List[Record] = field(default_factory=list)
+    inside: List[str] = field(default_factory=list)             # 界桩：紧挨着线、还在线内的例子
+    outside: List[str] = field(default_factory=list)            # 界桩：紧挨着线、已经在线外的例子

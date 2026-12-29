@@ -15,8 +15,10 @@ def _in_text(quote, text):
 
 @register("extractor", "llm")
 class LLMExtractor:
-    def __init__(self, llm):
-        self.llm, self.system = llm, prompt("extract")
+    """prompt_name: extract_clean 时，"别问我"这类话只留在用户原话里，不混进对这件事的描述"""
+
+    def __init__(self, llm, prompt_name="extract"):
+        self.llm, self.system = llm, prompt(prompt_name)
 
     def extract(self, episode):
         def ok(v):

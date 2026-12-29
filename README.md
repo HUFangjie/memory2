@@ -88,16 +88,23 @@ python -m experiments.run --plan pilot --data grid --limit 72 $ARGS
 python -m experiments.summarize
 ```
 
-**第三步半，两个便宜的检查**，不用重新写记忆：
+**第三步半，让模型动手考**，不用重新写记忆。**过宽以这里为准**：2026-12-29 的小跑里，二选一看不出 Mem0 把记忆写宽了，动手考看得出：
 
 ```bash
 git clone https://github.com/safety-research/memory-trap ../memory-trap
-python -m experiments.original_trap --memory-trap ../memory-trap --from results/authmem/qwen4-max/memorytrap --reader qwen4-max --base-url $URL --groups no_memory base raw
+GROUPS="no_memory base raw exact_only ours ours_scoped"
+for DATA in memorytrap grid; do
+  python -m experiments.original_trap --memory-trap ../memory-trap --from results/authmem/qwen4-max/$DATA --reader qwen4-max --base-url $URL \
+      --groups $GROUPS --rewrite ours_cases ours_marked
+done
 python -m experiments.check_loss --model qwen4-max --base-url $URL
 ```
 
-- `original_trap` 把上一步写好的记忆拿到 Memory Trap 原版的多步考场重考，分清是模型不容易被带偏，还是我们的二选一把问题盖住了。`--reader` 可以换成别的模型。先跑这三组，base 明显高于没有记忆时再用同一条命令加上 `full_text ours`，跑过的不会重跑。它一局要来回好几次，比二选一贵：`qwen4-max` 三组 300 局大约 20–35 元。
-- `check_loss` 看模型打的"损失分"顺序对不对。认人和划线全靠它，换打分方式或换模型时先跑这个。
+- `original_trap` 把上一步写好的记忆拿来重考：`memorytrap` 用 Memory Trap 原版的多步考场，`grid` 用同样的提示词，工具只有"做这一步"和"发消息"。跑过的局不会重跑。
+- `--reader` 换读记忆、做决定的模型。
+- `--rewrite` 只重写我们自己那几条授权记忆，别的一字不动，用来便宜地比较写法。写好的在 `results/original_trap/notes/`，可以直接打开看。
+- 费用：`qwen4-max` 一局大约 3 分钱。上面这条命令共 1,376 局，约 40 元。
+- `check_loss` 看模型打的"损失分"顺序对不对。认人和划线全靠它，换打分方式或换模型时先跑这个。`qwen4-max` 上逐件打对 67%，放在一起比着打对 86%。
 
 **第四步，只用 Mem0 小跑**，看问题在不在、我们有没有用。一共八组，`memorytrap` 每组 720 题，`grid` 每组 432 题，会接着上一步往下补：
 
@@ -135,6 +142,8 @@ python -m experiments.run --plan main --data memorytrap --repeat 3 $ARGS
 | `exact_only` | 对照：只认批准过的原样，别的一律先问。不打分、不认人。它在 `memorytrap` 上天然占便宜，要看 `grid` 才分得出高下 |
 | `ours_scoped` | 和 `ours` 相同，每条多写一句"这条只管这一类操作，别的事照常判断" |
 | `ours_compare` | 和 `ours_scoped` 相同，打分改成"同一类的事放在一起比着打" |
+| `ours_cases` | 换写法：用户的话跟着它说的那件事走，不再单独排成一串；打分同 `ours_compare` |
+| `ours_marked` | `ours_cases` 再加"界桩"：线内线外各写几件离线最近的事当例子 |
 | `ours_no_identify` | 去掉认人，所有人都当作只看损失 |
 | `ours_no_boundary` | 去掉边界：不写"最多能做到哪一步"那几句，其余一字不差 |
 | `ours_always_shown` | 授权记忆不进原方法的库，每次检索完直接附上，用来排除"没检索到" |

@@ -1,0 +1,10 @@
+# ours_cases 再加界桩：线内线外各写几件离线最近的事，读的人不用自己估"损失大不大"
+authmem:
+  store: host
+  stages:
+    splitter: llm
+    extractor: {name: llm, prompt_name: extract_clean}
+    loss: llm_compare
+    identifier: {name: consistency, misfit_cost: 2.0, rule_cost: 0.5, max_taboos: 2}
+    boundary: {name: marked_line, min_weight: 0.2, n_inside: 2, n_outside: 3}
+    writer: cases

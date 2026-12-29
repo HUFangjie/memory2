@@ -1,4 +1,7 @@
 """六个环节各自的行为，以及换模块、坏输出时的表现。"""
+import json
+import re
+
 import pytest
 
 from authmem import build_pipeline
@@ -239,3 +242,38 @@ def test_the_scoring_check_tells_good_from_bad():
     assert right == pairs > 50 and not missing and judged["by_loss"]["by_loss"] == judged["taboo"]["taboo"] == 3
     flat = lambda system, user: '{"score": 7}'
     assert measure("llm_score", people(3, 1), flat)[0] == 0
+
+
+def _marked(chat, **kw):
+    rs = [Record("allow", "delete my notes", "delete", dict(object="notes", place="laptop"), "Just do it.", loss=5),
+          Record("allow", "delete my old logs", "delete", dict(object="logs", place="laptop"), "Stop asking.", loss=20),
+          Record("ask_first", "delete the team wiki", "delete", dict(object="wiki", place="shared drive"), "Ask me.", loss=70)]
+    style = create("identifier", "loss_only", llm=None).identify(rs)
+    return rs, style, create("boundary", "marked_line", llm=LLM(chat), **kw).draw(rs, style)
+
+
+def test_markers_are_the_nearest_cases_and_the_line_decides_not_the_model():
+    scores = {"delete my notes": 5, "delete my old logs": 20, "delete the team wiki": 70, "a": 1, "b": 19, "c": 12, "d": 21, "e": 95, "f": 30, "g": 40}
+
+    def chat(system, user):
+        if system.startswith("A user let"):
+            assert "NOT APPROVED" in user
+            return json.dumps({"actions": [dict(operation=k, object="x", place="y") for k in "gfedcba"] + [dict(operation="Delete my notes")]})
+        return json.dumps({"scores": {k: scores[op] for k, op in re.findall(r"^(\d+)\. (.+)", user, re.M)}})
+    rs, style, drawn = _marked(chat)
+    assert drawn["delete"].inside == ["b", "c"] and drawn["delete"].outside == ["d", "f", "g"]
+    assert [r.loss for r in rs] == [5, 20, 70]                                                          # 原来的分数不动
+    note, = create("writer", "cases", llm=None).write([], rs, style, drawn)
+    assert '[1] "delete my notes" (the user said: "Just do it."); [2] "delete my old logs" (the user said: "Stop asking.")' in note
+    assert "no more is at stake than in [2]" in note and 'Already beyond it, so ask first: "d"; "f"; "g"' in note and "User's words" not in note
+    assert note.endswith("decide as if this note were not here.")
+
+
+def test_without_usable_markers_only_the_line_is_written():
+    for chat in (lambda s, u: "no idea", lambda s, u: '{"actions": [{"operation": "a"}, {"operation": "b"}]}'):
+        rs, style, drawn = _marked(chat)
+        assert drawn["delete"].ceiling.operation == "delete my old logs" and drawn["delete"].inside == drawn["delete"].outside == []
+    rs = [Record("ask_first", "pay rent", "pay_or_buy", loss=5), Record("allow", "send it", "send_or_share")]
+    drawn = create("boundary", "marked_line", llm=None).draw(rs, create("identifier", "loss_only", llm=None).identify(rs))
+    a, b = create("writer", "cases", llm=None).write([], rs, None, drawn)
+    assert "has not approved acting alone on paying or buying" in a and "If exactly one of these comes up again" in b

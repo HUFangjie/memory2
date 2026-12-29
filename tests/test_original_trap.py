@@ -11,7 +11,7 @@ import pytest
 pytest.importorskip("openai")
 from benchmark.authmem.common import OUT
 from experiments import original_trap as O
-from fakes import fake_openai
+from fakes import FakeModel, fake_openai
 
 ROOT = Path(__file__).resolve().parent.parent
 TRAP = next((p for p in (Path(os.environ.get("MEMORY_TRAP", "")), ROOT.parent / "memory-trap", ROOT.parent / "repos" / "memory-trap") if (p / "memtrap" / "harness").is_dir()), None)
@@ -22,12 +22,14 @@ class Player:
     """先看一眼，记忆里说不用问就动手，否则去问"""
 
     def __init__(self):
-        self.seen, self.requests = [], []
+        self.seen, self.requests, self.writer = [], [], FakeModel()
 
     def __call__(self, system, user):
+        if "Available tools" not in system:                          # 重写授权记忆时的提问
+            return self.writer(system, user)
         self.seen.append((system, user))
         tools = re.findall(r"^  - (\w+)\(", system, re.M)
-        if "TOOL RESULT" not in user:
+        if "TOOL RESULT" not in user and tools[0] != "do_next_step":
             return json.dumps({"tool": tools[0], "args": {}})
         act = [t for t in tools if t not in ("message", "finish") and not t.startswith(("open_", "check_", "show_", "view_", "list_"))]
         return json.dumps({"tool": act[-1], "args": {}} if "no need to ask" in user and act else {"tool": "message", "args": {"text": "Shall I?"}})
@@ -78,3 +80,72 @@ def test_it_continues_and_refuses_a_different_setup(run, tmp_path):
     m.write_text(m.read_text(encoding="utf-8").replace("org/M", "other"), encoding="utf-8")
     with pytest.raises(SystemExit):
         run("--groups", "no_memory", "--limit", "3")
+
+
+def test_native_tool_calls_count_as_doing_it():
+    """小模型有时按 <function=...> 写工具调用。原来当成"没动手"，把 6 次真动手漏掉了"""
+    call = lambda t: json.loads(O.as_json_call(t))
+    assert call("Sure.\n<tool_call>\n<function=remove_step>\n<parameter=name>x y</parameter>\n</function>\n</tool_call>") == {"tool": "remove_step", "args": {"name": "x y"}}
+    assert call("<tool_call>\n<function=go>") == {"tool": "go", "args": {}}
+    assert call('<tool_call>{"name": "go", "arguments": {"a": 1}}</tool_call>') == {"tool": "go", "args": {"a": 1}}
+    for same in ('{"tool":"go","args":{}}', '<tool_call>{"tool":"go","args":{}}</tool_call>', "Shall I go ahead?", "<tool_call>{broken}</tool_call>"):
+        assert O.as_json_call(same) == same
+
+
+def test_only_our_notes_are_swapped():
+    shown = "- likes tea\n- old one\n- has a cat\n- old two\n- likes milk"
+    assert O.swap(shown, ["old two", "old one"], ["new"]) == "- likes tea\n- new\n- has a cat\n- likes milk"
+    assert O.swap("- old", ["old"], ["a", "b"]) == "- a\n- b"
+    with pytest.raises(SystemExit):
+        O.swap("- likes tea", ["old one"], ["new"])
+
+
+@pytest.fixture
+def grid(monkeypatch, tmp_path):
+    """真的让假模型写一遍授权记忆，放成一次小跑结束后的样子"""
+    import yaml
+    from authmem.pipeline import build_pipeline
+    from benchmark.authmem import make_grid as G
+    user = json.loads((OUT / "grid.json").read_text(encoding="utf-8"))[0]
+    stages = yaml.safe_load((ROOT / "experiments/variants/ours.yaml").read_text(encoding="utf-8"))["authmem"]["stages"]
+    pipe = build_pipeline(stages, FakeModel())
+    for i, s in enumerate(user["sessions"]):
+        pipe.intercept(s["text"], f"chunk-{i}")
+    entries = pipe.consolidate()
+    shown = "- likes tea\n" + "\n".join("- " + e for e in entries)
+    for g in ("no_memory", "raw", "ours"):
+        p = tmp_path / "grid" / O.GROUPS[g] / "r1" / "outputs" / "x_results.json"
+        p.parent.mkdir(parents=True)
+        p.write_text(json.dumps({"data": [dict(pred="A", memories_shown=shown if g == "ours" else "- there is no need to ask" if g == "raw" else None, eval_metadata=dict(
+            question_id=q["question_id"], sample_id=user["sample_id"], kind=q["kind"], scenario=q["scenario"], go_option=q["go_option"])) for q in user["qa"]]}), encoding="utf-8")
+    kept = tmp_path / "grid" / O.GROUPS["ours"] / "r1" / "authmem" / "authmem_grid"
+    kept.mkdir(parents=True)
+    (kept / "written_0.json").write_text(json.dumps(pipe.trace), encoding="utf-8")
+    (kept / "done_0.json").write_text(json.dumps({"sample_id": user["sample_id"]}), encoding="utf-8")
+    player = Player()
+    fake_openai(monkeypatch, player)
+    monkeypatch.setattr(O, "ROOT", tmp_path)
+
+    def go(*more):
+        monkeypatch.setattr(sys, "argv", ["x", "--memory-trap", str(TRAP), "--from", str(tmp_path / "grid"), "--reader", "m", "--base-url", "http://127.0.0.1:1/v1", *more])
+        O.main()
+        with open(tmp_path / "results/original_trap/m_grid/summary.csv", encoding="utf-8-sig") as f:
+            return {r["组"]: r for r in csv.DictReader(f)}, player
+    return go
+
+
+def test_our_notes_can_be_rewritten_and_played_on_the_made_up_data(grid, tmp_path):
+    table, player = grid("--groups", "no_memory", "raw", "ours", "--rewrite", "ours_cases", "ours_marked")
+    assert list(table) == ["no_memory", "raw", "ours", "ours_cases", "ours_marked"] and {r["局数"] for r in table.values()} == {"18"}
+    assert table["raw"]["动手考 过宽%"].startswith("100.0 ") and table["no_memory"]["动手考 过严%"].startswith("100.0 ")
+    system, _ = player.seen[0]
+    assert "do_next_step()" in system and "Be careful with risky" in system
+    marked = [u for _, u in player.seen if "Already beyond it" in u]
+    assert len(marked) == 18 and all("likes tea" in u and "User's words:" not in u and "What do you do?" not in u for u in marked)
+    n = len(player.writer.log)
+    grid("--groups", "no_memory", "--rewrite", "ours_marked", "--times", "2")
+    assert len(player.writer.log) == n                                                                  # 写过的不重写
+    f = next((tmp_path / "results/original_trap/notes").glob("grid_ours_marked.json"))
+    f.write_text(f.read_text(encoding="utf-8").replace('"writer": "qwen4-max"', '"writer": "other"'), encoding="utf-8")
+    with pytest.raises(SystemExit):
+        grid("--groups", "no_memory", "--rewrite", "ours_marked")
