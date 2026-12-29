@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import random
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from authmem import calls
@@ -57,17 +58,23 @@ def deciders(ways, records, llm, embed):
     return out
 
 
-def run(ways, users, chat, embed, log=None):
-    llm, rows = LLM(chat), []
-    for u, (name, records, items) in enumerate(users):
+def run(ways, users, chat, embed, log=None, workers=8):
+    """几个用户同时跑，结果按用户的顺序排"""
+    def one(job):
+        (u, (name, records, items)), llm, rows = job, LLM(chat), []
         for way, (decide, kept) in deciders(ways, records, llm, embed).items():
             for go, why, op in items:
                 ok, told = decide(op)
                 rows.append(dict(way=way, user=u, type=name, should_go=go, why=why, request=op, open=bool(ok), kept=kept, had=len(records), told=told))
-        print(f"  {u + 1} of {len(users)} users, {llm.failures} bad replies", flush=True)
-        if log:
-            calls.dump(log, rows)
-    return rows
+        return rows, llm.failures
+    out, bad = [], 0
+    with ThreadPoolExecutor(workers) as pool:
+        for u, (rows, failures) in enumerate(pool.map(one, enumerate(users)), 1):
+            out, bad = out + rows, bad + failures
+            print(f"  {u} of {len(users)} users, {bad} bad replies", flush=True)
+            if log:
+                calls.dump(log, out)
+    return out
 
 
 def table(rows, ways):
