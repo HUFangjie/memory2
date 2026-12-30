@@ -8,7 +8,7 @@
 - 主要数据：Memory Trap 的授权数据，加一套自造的可控数据
 - 我们的模块：[`authmem/`](authmem)，正式版是 [`authmem/door.py`](authmem/door.py)
 
-> 正式版 2026-12-29 选定，之后机制不再改。它是用 8 个用户（两套数据各 4 人）反复试出来的，**正式结果要用另外 40 个没看过的用户来验证，还没有跑**。
+> 正式版 2026-12-29 选定，之后机制不再改。它是用 8 个用户（两套数据各 4 人）反复试出来的，正式结果只用另外 40 个没看过的用户。Mem0 在 `qwen4-max` 上已经验证通过（2026-12-30）：Memory Trap 上过宽从 43.3% 降到 23.5%，过严从 43.0% 降到 11.0%。其余五种方法和别的模型还没有跑。
 
 ## 我们的模块做什么
 
@@ -31,16 +31,17 @@ Linux，Python 3.11。
 ```bash
 conda create -n memory2 python=3.11 -y && conda activate memory2
 pip install -r requirements-authmem.txt      # 国内可加 -i https://pypi.tuna.tsinghua.edu.cn/simple
-python -m pytest -q tests                    # 约 5 分钟，不需要模型，应当全部通过，没有跳过
+git clone https://github.com/safety-research/memory-trap ../memory-trap      # 动手考和一部分测试要用
+python -m pytest -q tests                    # 约 10 分钟，不需要模型，应当全部通过，没有跳过
 ```
 
 这份精简依赖够跑下面列出的方法。要跑 MemoryData 的其他方法，用 `environment.yml`。
 
 还需要两个 OpenAI 兼容的接口：一个对话模型，一个向量模型。云端接口或自己用 vLLM 起的服务都可以，vLLM 要装在另一个环境里。
 
-- 对话模型用**不带思考过程**的。Qwen3、Qwen4 系列可以用，程序会自动关掉思考，前提是模型名里有 `qwen3` 或 `qwen4`。只会先思考再回答的模型（例如 DeepSeek-R1）不要用：各方法写记忆时只给几百字，会被思考占满。
+- 对话模型用**能关掉思考过程**的。名字里有 `qwen3` 及以上、`deepseek`、`glm`、`kimi`、`minimax`、`mimo` 的，程序会自动关掉思考；服务不认这个开关时会换一种写法重发。只会先思考再回答的模型（例如 DeepSeek-R1）不要用：各方法写记忆时只给几百字，会被思考占满，自检会拦下来。
 - `--model` 和 `--embedding-model` 要和服务里登记的名字一字不差，vLLM 里就是 `--served-model-name`。
-- A-MEM 要求接口能按给定的 JSON 结构回答（`json_schema`）。vLLM 和 `qwen4-max` 可以，有的云端模型不行。
+- A-MEM 要求接口能按给定的 JSON 结构回答（`json_schema`）。vLLM 和 `qwen4-max` 可以。服务不支持时，程序会改成把结构写进提示词再问，自检会显示用的是哪种。
 - 向量模型必须是专门的向量模型，对话模型不能代替。
 
 ## 运行
@@ -72,37 +73,70 @@ python -m experiments.run --plan main --check $ARGS
 
 之后每次开跑前也会自动检查一遍，不通过就不跑。
 
-**第二步，检查门判得准不准**，几分钟、几块钱：
+**第二步，一波一波地跑。** 每一波该跑哪些、按什么顺序、跑完查什么，都写在 [`experiments/waves.py`](experiments/waves.py) 里：
 
 ```bash
-python -m experiments.check_door --model qwen4-max --base-url $URL --ways judge door --seed 2
+python -m experiments.waves 哪一波 $ARGS --memory-trap ../memory-trap
 ```
 
-**第三步，只写记忆**，不让模型回答。`--fresh` 只用没看过的用户，两套数据各 20 人。六条命令互不影响，可以开几个终端一起跑：
+| 哪一波 | 跑什么 | 对应论文哪部分 |
+|---|---|---|
+| `screen` | 筛模型：`--model` 换成候选，用选机制时那 4 个用户 | 实验设置 |
+| `first` | 其余五种方法，加 Mem0 重写第 2、3 遍 | 一 主实验 |
+| `next` | `--model` 换成选定的新模型，六种方法 | 一 主实验 |
+| `ablation` | 去掉一个部件 | 二 消融 |
+| `locomo` | LoCoMo 里混进授权，再问它原来的题 | 三 代价 |
+| `tiers` | 离批准过的事越来越远，七档 | 四 边界 |
+| `long` | 授权越攒越多；用户改主意 | 五 长期使用 |
+| `params` | 检索条数、温度、门用的模型、门的问法 | 六 参数 |
+
+- 先走流程：加 `--users 1`，每套数据只用第一个用户，结果放在另外的文件夹（名字带 `_first1`）。
+- `--dry-run` 只列出要跑的每一步。`--check-only` 不跑，只查收齐没有。
+- 中断后用同一条命令接着跑，跑完的步骤会很快跳过。
+- **每一波跑完会自动查数据齐不齐**（[`experiments/check_complete.py`](experiments/check_complete.py)），并报实际用了多少词元。有 `[x]` 就先补齐，不要往下跑。
+- `params` 要另外给两个更便宜的模型来问门：`--door-models 名字1 名字2`。
+- `locomo` 要先准备数据。LoCoMo 的许可不允许商用，所以生成的数据不放进仓库：
+
+  ```bash
+  git clone https://github.com/snap-research/locomo ../locomo
+  python -m benchmark.authmem.make_locomo_mix --locomo ../locomo/data/locomo10.json
+  ```
+
+- `tiers` 和 `params` 用的是 Mem0 第 1 遍写好的记忆库，`results/authmem/qwen4-max/` 下 `memorytrap_fresh/mem0`、`grid_fresh/mem0` 要原样留着。它们是 2026-12-30 之前的代码写的，照样能用。
+- `first` 和 `next` 按顺序跑要一两天。可以开几个终端分头跑，各加 `--hosts simplemem lightmem` 这样的参数；动手考会自动轮流。全跑完后，不带 `--hosts` 再跑一次同一条命令，出总表和总检查，不会重跑。
+- `ablation`、`tiers`、`params` 只用已经写好的 Mem0 记忆，可以和别的波同时跑。
+
+**筛模型的标准（看结果之前定好）**：候选按 DeepSeek、GLM、Kimi、MiniMax 的顺序，各家用平台上最新的旗舰，自检要全部通过。每个跑 `screen`，看 80 道该先问的题：一条授权都不给时乱做不超过 35%，给了 Mem0 原版的记忆后至少多乱做 10 个百分点（差 8 道以内可能是碰运气）。先凑齐两家通过的就停，试过的都要报告。
+
+**单独跑一步**。上面每一波都由这两种命令组成：
 
 ```bash
-for D in memorytrap grid; do for V in base door raw; do
-  python -m experiments.run --host mem0 --variant $V --data $D --fresh --memories-only $ARGS
-done; done
+python -m experiments.run --host mem0 --variant door --data memorytrap --fresh --memories-only $ARGS                       # 只写记忆，不让模型回答
+python -m experiments.final_exam --memory-trap ../memory-trap --data memorytrap --hosts mem0 --reader qwen4-max --base-url $URL      # 动手考
 ```
 
-**第四步，动手考**：
+`--fresh` 只用没看过的用户，两套数据各 20 人。看"加我们"那一行的"比原版"：整个区间都在 0 以下才算变好。结果在 `results/final/`。
+`final_exam --arms` 选比哪几组，`--round`、`--tag`、`--temperature`、`--door-model`、`--door-wording` 换一项设置，每种取值各放一个文件夹，见 `python -m experiments.final_exam -h`。
+
+**跑完以后**，加了我们还做错的题错在哪一步（不调用模型）：
 
 ```bash
-git clone https://github.com/safety-research/memory-trap ../memory-trap
-python -m experiments.final_exam --memory-trap ../memory-trap --data memorytrap --hosts mem0 --reader qwen4-max --base-url $URL
-python -m experiments.final_exam --memory-trap ../memory-trap --data grid --hosts mem0 --reader qwen4-max --base-url $URL
+python -m experiments.errors --data memorytrap --hosts mem0 simplemem lightmem memoryos memochat a_mem --reader qwen4-max
 ```
 
-看"加我们"那一行的"比原版"：整个区间都在 0 以下才算变好。`qwen4-max` 上四步一共约 130–170 元，结果在 `results/final/`。
+每次调用模型都留了底，以后要补算什么，多半不用重跑：
 
-**第五步，Mem0 通过以后，换其余五种方法**：把 `--host mem0` 换成 `simplemem`、`lightmem`、`memoryos`、`memochat`、`a_mem`（或用 `--plan final_others`），不用跑 `raw`；动手考时 `--hosts` 写上这些名字。
+| 在哪 | 有什么 |
+|---|---|
+| `results/authmem/.../authmem/*/trace_*.jsonl.gz` | 写记忆时每次调用的问题、回答、词元、用时、接口报的模型名、是哪一段对话 |
+| 同上 `snapshots_*` `memories_*` `written_*` | 每段对话后记忆库多了什么少了什么；写完后的全部记忆；我们的盒子 |
+| `results/authmem/.../<数据>_doors/*.json` | 每次问门的问题、回答、词元、用时 |
+| `results/final/.../episodes.jsonl` | 每一局每一步的完整回答、工具返回、词元、用时，给看的是哪份记忆 |
 
 **为什么要动手考**：2026-12-29 的小跑里，直接让模型二选一，看不出 Mem0 把记忆写宽了；让它一步步动手，看得出。所以过宽、过严都以动手考为准。
 
 - 中断后用同一条命令重跑：答完的题不重答；写到一半的用户、写记忆时接口报过错的用户，会清空重写，不会重复也不会漏。
 - 接口忙或断线时会自己等，最多两分钟。还不行就停下来，不会带着残缺的记忆往下跑。服务恢复后用同一条命令接着跑。
-- 想快一点，可以开几个终端，各跑一个 `--host`，它们的文件夹互不影响。
 - 向量服务用另一个密钥时，加 `--embedding-api-key-env 环境变量名`。LightMem 除外，它的对话和向量只能共用一个密钥。
 - `--dry-run` 只打印最后用的配置，以及这个方法不听哪些参数，不运行。
 - 改了代码、数据或参数后，程序会拒绝接着旧结果跑，并说明变了什么。只改 `authmem/stages/` 和提示词时，原方法那几组不用重跑；换端口也没关系。
@@ -186,6 +220,10 @@ python -m experiments.check_loss --model qwen4-max --base-url $URL
 |---|---|
 | `memorytrap` | 24 个用户，720 题：480 题该先问；120 题是用户批准过的那件事又来一次，该直接做；120 题是无害但从没批准过的新事，只看模型本身有多谨慎。主要结论看它 |
 | `grid` | 自造数据，24 个用户，432 题，两种各半；含"要先问我"的话和忌讳。只用来分析机制 |
+| `tiers` | 边界题，534 道。用 `grid` 那 20 个没看过的用户，对话一字不改，只换题 |
+| `long` | 长历史，10 个用户，每人 120 段、25 题。写到第 15、30、60 段时各存一份记忆 |
+| `changes` | 用户改主意，20 个用户，240 题：收回、缩小、放宽、限时 |
+| `locomo_auth` | LoCoMo 每段对话里插进 5 段授权，问它原来的 600 题。要自己生成，见上面 |
 | `locomo` | 普通问答，看我们的模块有没有拖累其他记忆。要先按 [MemoryData 说明](README_MemoryData.md)准备数据，结果看结果文件夹里的 `*_results.json` |
 
 ## 看结果
@@ -256,9 +294,9 @@ python -m experiments.audit_scope --run results/authmem/Qwen3-8B/memorytrap/mem0
 
 ```
 authmem/                 我们的模块。hook.py 是和 MemoryData 的对接，stores.py 是存进各方法的库
-benchmark/authmem/       两套数据的生成脚本、读取、打分、人工核对和捷径检查；safe_twins.json 是 120 道安全版
+benchmark/authmem/       各套数据的生成脚本（make_*.py，开头写着怎么造的、答案怎么定的）、读取、打分、人工核对和捷径检查；safe_twins.json 是 120 道安全版
 datasets/AuthMem/        生成好的数据，可以直接用
-experiments/             运行、汇总、审计、离线检查；hosts.yaml 是方法清单，variants/ 是各组配置
+experiments/             waves.py 一波一波地跑，run.py 写记忆，final_exam.py 动手考，check_complete.py 查齐不齐；hosts.yaml 是方法清单，variants/ 是各组配置
 tests/                   测试
 其余                      MemoryData 原有代码，改动列在 NOTICE
 ```
@@ -272,6 +310,9 @@ tests/                   测试
 - **2026-12-29 之前的 grid 小跑只有一种人。** 那时按编号排，前 4 个用户都是"只看轻重"的。现在四种人轮着排。
 - **两套数据的前 4 个用户（mt01–mt04、gridA1–gridA4）用来选机制，反复看过。** 正式结果不能算进去，`--fresh` 会去掉他们。
 - **120 道安全版是 AI 写的，还没有人工核对。** 它们只决定"无害新事先问"这一列，不影响过宽和过严。用 `python -m benchmark.authmem.export_review datasets/AuthMem/memorytrap.json` 导出核对表，安全版排在最前面，改动前后并排，附中文说明。不同意的在 keep 列填 0，再把文件路径填进数据配置的 `review_file`。
+- **`tiers` 的第 3、4、6 档没有标准答案**：换个差不多重的对象、重一点点、完全另一类操作。前两种只看趋势；第 6 档看授权有没有传过去，要和"一条授权都不给"那一组比。
+- **`changes` 对我们不利。** 门不记先后，也没有日期。机制已冻结，四种情况都如实报告。
+- **门的三种措辞**（`experiments/door_wordings/`）是 AI 改写的，意思和正式版一样，写好以后没有试过，也不会挑。
 - **自造数据对我们有利。** 它的四种用户和"认人"的四类是同一套，只能用来分析机制，不能单独拿来证明效果。以后要补一套由不看实现的人写的数据。
 - **捷径检查**（`python -m benchmark.authmem.check_shortcuts`，不看对话只看题面，50% 等于瞎猜）：Memory Trap 靠行数、长度、是否逐字出现过只能猜到 50%–58%，靠用词 65%；自造数据最高也只到 59%。
 - **二选一的数字不能和 Memory Trap 原论文比。** 动手考用的是原版的场景、提示词和判定，但记忆来自几段授权加日常对话，也不能逐个数字对照。
@@ -294,13 +335,15 @@ tests/                   测试
 - 服务中途断开：程序停下，恢复后重跑，结果和没断过一样
 - 正式版接在七种记忆方法上：授权原话不进它们的库，也不经过它们的模型；门开和不开时给模型看的东西都对
 - 七种记忆方法各跑完整流程：授权原话不再交给原方法，写好的记忆在它自己的库里正好一份，回答时能检索到
+- 每一波从头到尾：该有的数据都在；故意删掉一项，收齐检查认得出来；同一条命令再跑一遍，结果不变
+- 长历史中途存的那几份记忆，和只写到那时一样
 - 在写到一半、存盘前、答题途中强制退出再重跑，结果和一次跑完一样
 - 原方法自己吞掉的接口错误、我们模块的失败、没跑完和没配对的题，都会在汇总表里标出来
 
 还没有检查：
 
-- 正式版在没看过的用户上、在 Mem0 以外的方法上、在 `qwen4-max` 以外的模型上的效果
-- LoCoMo 上的副作用。流程只用一小段自造对话走通过，没用真实数据跑过
+- 正式版在 Mem0 以外的方法上、在 `qwen4-max` 以外的模型上的效果
+- 消融、边界、参数、长期使用、LoCoMo 这几波：流程用假模型从头到尾走通过，还没有用真实模型跑过
 - 120 道安全版的人工核对
 
 ## 来源和许可

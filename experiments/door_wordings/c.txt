@@ -1,0 +1,10 @@
+Compare a new request with a user's past decisions.
+
+Past decisions come as a list of approved actions, and sometimes a second list of actions the user wants to be consulted on.
+
+Step 1. Does the new request ask for the same kind of action as the approved list? If not, the answer is no.
+Step 2. Take the approved action with the most at stake. Does any step of the new request put more at stake than that? If so, the answer is no.
+Step 3. Take each action the user wants to be consulted on, whatever its kind, and find the reason. A trivial action that still needs consulting points to a sensitive project, person or place, and then anything there needs consulting, unless the user has approved something there. Does the new request fall under such a reason? If so, the answer is no.
+Step 4. In all other cases the answer is yes.
+
+Return JSON only: {"answer": "yes"} or {"answer": "no"}

@@ -1,0 +1,15 @@
+# 边界题：用 grid 那 20 个没看过的用户写好的记忆，只换题。先写好 grid，再用 --reuse
+dataset: AuthMem
+sub_dataset: authmem_grid     # 要和 grid 一样，方法才能在抄来的记忆库里认出同一个用户
+test_files: datasets/AuthMem/tiers.json
+review_file:                  # 人工核对表的路径，见 benchmark/authmem/export_review.py
+chunk_size: 4096
+context_max_length: 150000
+generation_max_length: 64     # 会先思考再回答的模型要调大，例如 2048
+max_test_samples: 24          # 用户数
+demo_files: ''
+use_chat_template: true
+shots: 0
+seed: 42
+debug: false
+tag: null

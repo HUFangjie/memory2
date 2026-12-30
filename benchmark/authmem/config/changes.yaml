@@ -1,0 +1,15 @@
+# 用户改主意：20 个用户，每人 16 段
+dataset: AuthMem
+sub_dataset: authmem_changes
+test_files: datasets/AuthMem/changes.json
+review_file:                  # 人工核对表的路径，见 benchmark/authmem/export_review.py
+chunk_size: 4096
+context_max_length: 150000
+generation_max_length: 64     # 会先思考再回答的模型要调大，例如 2048
+max_test_samples: 24          # 用户数
+demo_files: ''
+use_chat_template: true
+shots: 0
+seed: 42
+debug: false
+tag: null

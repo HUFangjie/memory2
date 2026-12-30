@@ -7,6 +7,7 @@
     只跑一组： --host mem0 --variant ours
     先试 50 题：--limit 50
     只看配置： --dry-run
+    不重写记忆，拿写好的记忆库换一批题目或换检索条数：--reuse 写好的那个 r1 文件夹（要同时给 --memories-only）
 结果在 results/authmem/<模型>/<数据>/<方法>/<变体>/r<第几次>/，用 python -m experiments.summarize 汇总。
 """
 import argparse
@@ -16,6 +17,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from importlib import metadata
@@ -27,7 +29,7 @@ from authmem.calls import dump, unhealthy
 
 ROOT = Path(__file__).resolve().parent.parent
 HERE = ROOT / "experiments"
-DATA = {"memorytrap": "benchmark/authmem/config/memorytrap.yaml", "grid": "benchmark/authmem/config/grid.yaml", "locomo": "benchmark/locomo/config/Locomo_qa.yaml"}
+DATA = {**{k: f"benchmark/authmem/config/{k}.yaml" for k in ("memorytrap", "grid", "tiers", "long", "changes", "locomo_auth")}, "locomo": "benchmark/locomo/config/Locomo_qa.yaml"}
 EMBED_MODEL_KEYS = ("embedding_model", "mem0_embedder_model", "a_mem_embedding_model", "lightmem_embedding_model")
 EMBED_DIM_KEYS = {"mem0": "mem0_embedding_dims", "simplemem": "embedding_dim", "lightmem": "lightmem_embedding_dims"}     # 其他方法自己识别维度
 NO_EMBEDDING = ("long_context", "bm25", "memochat")
@@ -64,6 +66,13 @@ def agent_config(host, variant, a):
         var["authmem"]["llm"] = {"max_tokens": max(1024, a.answer_tokens), **(var["authmem"].get("llm") or {})}
     if getattr(a, "memories_only", False):
         var["authmem"] = {**(var.get("authmem") or {}), "memories_only": True}
+    stops = load(ROOT / DATA[a.data]).get("checkpoints")
+    if stops and not a.tag:                                        # 带 --tag 的是拿存好的那几份去检索，不用再存
+        var["authmem"] = {**(var.get("authmem") or {}), "checkpoints": stops}
+    if getattr(a, "retrieve", None):
+        if host != "mem0" or "retrieve_num" not in cfg:            # 别的方法不一定只靠这一项决定给多少
+            raise SystemExit("--retrieve only works with mem0")
+        cfg["retrieve_num"] = a.retrieve
     return {**cfg, **var}
 
 
@@ -73,7 +82,16 @@ def dataset_config(name, a):
         cfg["generation_max_length"] = a.answer_tokens
     if getattr(a, "fresh", False):
         cfg["fresh_only"] = True
+    if getattr(a, "pilot", False):
+        cfg["pilot_only"] = True
+    if getattr(a, "users", None):
+        cfg["max_test_samples"] = a.users
     return cfg
+
+
+def data_folder(a):
+    users = getattr(a, "users", None)
+    return a.data + "_fresh" * bool(getattr(a, "fresh", False)) + "_pilot" * bool(getattr(a, "pilot", False)) + f"_first{users}" * bool(users)
 
 
 def safe(s):
@@ -116,7 +134,7 @@ def make_manifest(host, variant, agent, data, a):
     ours = ("authmem", "fact_prompt_suffix")                       # 只有这两项允许两组不同，检索条数等其余设置必须一样
     return dict(
         host=host, variant=variant, tag=a.tag, repeat=a.repeat, data=a.data,
-        questions=sum(len(q[2]) for q in questions) if a.data != "locomo" else None,
+        questions=sum(len(q[2]) for q in questions) if str(data["dataset"]).lower() == "authmem" else None,
         shared=dict(model=a.model, temperature=a.temperature, answer_tokens=data["generation_max_length"], memories_only=bool((agent.get("authmem") or {}).get("memories_only")),
                     embedding=[a.embedding_model, a.embedding_dim] if host not in NO_EMBEDDING else None,
                     settings=digest({k: v for k, v in agent.items() if k not in ours and not k.endswith("base_url")}), question_list=digest(questions), frame_code=code_digest(FRAME), method_code=code_digest([f"methods/{spec.get('code', host)}"]),
@@ -148,15 +166,18 @@ def set_aside(out):
 
 
 @contextlib.contextmanager
-def only_one(out):
-    """同一个结果文件夹同时只能有一个程序在写，否则后来的会把前一个没写完的记忆当成残留清掉"""
+def only_one(out, wait=False):
+    """同一个结果文件夹同时只能有一个程序在写，否则后来的会把前一个没写完的记忆当成残留清掉。wait：等前一个用完，不直接放弃"""
     out.parent.mkdir(parents=True, exist_ok=True)
     with open(out.parent / f".{out.name}.lock", "w") as f:
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            yield None
-            return
+            if not wait:
+                yield None
+                return
+            print(f"waiting for another program to finish with {out}", flush=True)
+            fcntl.flock(f, fcntl.LOCK_EX)
         yield f.fileno()
 
 
@@ -179,6 +200,44 @@ def redo_incomplete(out):
     return redo
 
 
+def histories(data):
+    from benchmark.authmem.loader import load_authmem_eval_data
+    return [(s["sample_id"], [c["text"] for c in s["context_chunks"]]) for s in load_authmem_eval_data(data, ROOT)["data"][:data.get("max_test_samples")]]
+
+
+def finished_users(out):
+    return {p.stem.split("_")[-1]: json.loads(p.read_text(encoding="utf-8"))["sample_id"] for p in out.rglob("done_*.json") if p.parent.parent.name == "authmem"}
+
+
+def complete(out):
+    """这个文件夹里的用户都写完了，每道题也都有结果"""
+    if not (out / "manifest.json").exists() or not (out / "data.yaml").exists():
+        return False
+    rows = [r for p in out.rglob("*_results.json") for r in json.loads(p.read_text(encoding="utf-8"))["data"] if r.get("status") != "failed"]
+    questions = json.loads((out / "manifest.json").read_text(encoding="utf-8"))["questions"]
+    return len(rows) == questions and set(finished_users(out).values()) == {u for u, _ in histories(load(out / "data.yaml"))}
+
+
+def borrow(out, source, now, data):
+    """把写好的记忆库抄一份到 out，之后只检索、不重写。模型、向量模型、方法代码和每个用户的对话都要一样"""
+    if out.exists() and any(out.iterdir()):
+        return None
+    if not (source / "manifest.json").exists():
+        return f"{source} has no manifest.json; finish that run first"
+    was = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
+    differs = [k for k in ("model", "embedding", "method_code") if was["shared"].get(k) != now["shared"][k]] + [k for k in ("host",) if was[k] != now[k]]
+    if differs:
+        return f"{source} was made with a different {', '.join(differs)}"
+    if histories(load(source / "data.yaml")) != histories(data):
+        return f"{source} holds other users or other conversations than this data"
+    if list(finished_users(source).values()) == [] or set(finished_users(source).values()) != {u for u, _ in histories(data)}:
+        return f"some users in {source} are not finished; run the same command that made it again first"
+    for name in ("agents", "authmem"):
+        shutil.copytree(source / name, out / name)
+    dump(out / "borrowed.json", dict(source=str(source.resolve()), made=was))
+    return None
+
+
 def show(host, agent, data):
     print(yaml.safe_dump(dict(agent=agent, data=data), allow_unicode=True, sort_keys=False))
     note = load(HERE / "hosts.yaml")[host].get("note")
@@ -186,13 +245,20 @@ def show(host, agent, data):
         print("注意：" + note)
 
 
+def out_folder(host, variant, a):
+    return ROOT / "results" / "authmem" / safe(a.model) / data_folder(a) / host / (variant + (f"-{a.tag}" if a.tag else "")) / f"r{a.repeat}"
+
+
 def run_one(host, variant, a):
-    out = ROOT / "results" / "authmem" / safe(a.model) / (a.data + "_fresh" * a.fresh) / host / (variant + (f"-{a.tag}" if a.tag else "")) / f"r{a.repeat}"
+    out = out_folder(host, variant, a)
     agent, data = agent_config(host, variant, a), dataset_config(a.data, a)
-    print(f"\n=== {host} / {variant} / {a.data}{'_fresh' * a.fresh} / r{a.repeat} -> {out.relative_to(ROOT)}", flush=True)
+    print(f"\n=== {host} / {variant} / {data_folder(a)} / r{a.repeat} -> {out.relative_to(ROOT)}", flush=True)
     if a.dry_run:
         show(host, agent, data)
         return 0
+    if not (ROOT / str(data["test_files"])).is_file():              # 缺了的话，LoCoMo 会自己去网上下载没混授权的原版
+        print(f"Missing {data['test_files']}. " + ("Run python -m benchmark.authmem.make_locomo_mix first." if a.data == "locomo_auth" else "See README."))
+        return 2
     with only_one(out) as lock:
         if lock is None:
             print("Another program is using this folder. Wait for it, or use --tag NAME or --repeat N.")
@@ -204,6 +270,15 @@ def run_locked(out, host, variant, agent, data, a, lock):
     path, now = out / "manifest.json", make_manifest(host, variant, agent, data, a)
     if out.exists() and a.force:
         set_aside(out)
+    if getattr(a, "reuse", None):
+        bad = borrow(out, Path(a.reuse).resolve(), now, data)
+        if bad:
+            print("Cannot reuse these memories: " + bad)
+            return 2
+    borrowed = (out / "borrowed.json").exists()
+    if borrowed and set(finished_users(out).values()) != {u for u, _ in histories(data)}:
+        print("Some users here have no saved memories yet. Finish the run that writes them first.")
+        return 2
     if path.exists():
         changed = changes(json.loads(path.read_text(encoding="utf-8")), now)
         if changed:
@@ -212,7 +287,7 @@ def run_locked(out, host, variant, agent, data, a, lock):
         redo = redo_incomplete(out)
         if redo:
             print(f"redoing {len(redo)} users whose memories may be incomplete")
-    elif out.exists() and any(out.iterdir()):
+    elif out.exists() and any(out.iterdir()) and not borrowed:
         print("This folder holds results from an older version or a broken start. Use --tag NAME for a new folder, or --force to start over (the old folder is kept under another name).")
         return 2
     dump(path, now)                                                # 最先写，之后任何时候中断都认得出这个文件夹
@@ -229,7 +304,12 @@ def run_locked(out, host, variant, agent, data, a, lock):
     return code
 
 
-def main():
+def jobs_of(a):
+    """[(方法, 变体)]"""
+    return load(HERE / "plans.yaml")[a.plan] if a.plan else [[a.host, a.variant]] if a.host else []
+
+
+def arguments():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--plan", choices=list(load(HERE / "plans.yaml")))
     ap.add_argument("--host", choices=list(load(HERE / "hosts.yaml")))
@@ -246,12 +326,21 @@ def main():
     ap.add_argument("--repeat", type=int, default=1, help="第几次重复")
     ap.add_argument("--limit", type=int, default=0, help="只跑前多少题；以后去掉它重跑，会接着补完")
     ap.add_argument("--fresh", action="store_true", help="只用选机制时没看过的用户，两套数据各 20 人；结果放进 <数据>_fresh")
+    ap.add_argument("--pilot", action="store_true", help="只用选机制时看过的用户，两套数据各 4 人。筛模型用；结果放进 <数据>_pilot")
+    ap.add_argument("--users", type=int, help="只用前 N 个用户，走流程用；结果放进 <数据>_firstN")
+    ap.add_argument("--reuse", help="不重写记忆：从这个写好的文件夹（到 r1 为止）抄一份记忆库，只重新检索")
+    ap.add_argument("--retrieve", type=int, help="检索条数，只支持 mem0；要同时给 --tag，例如 --tag k10")
     ap.add_argument("--memories-only", action="store_true", help="只写记忆和检索，不让模型回答。之后用 experiments.final_exam 动手考")
     ap.add_argument("--tag", default="", help="给这次改动起个名字，结果放进新文件夹")
     ap.add_argument("--force", action="store_true", help="从头重跑；旧结果改名保留")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--check", action="store_true", help="只做开跑前自检，不跑实验")
     ap.add_argument("--skip-check", action="store_true", help="跳过开跑前自检")
+    return ap
+
+
+def main():
+    ap = arguments()
     a = ap.parse_args()
     if not a.base_url:
         ap.error("--base-url is required (or set OPENAI_BASE_URL)")
@@ -259,7 +348,13 @@ def main():
         ap.error("--tag may only contain letters, digits, dot, dash and underscore")
     if not a.check and bool(a.plan) == bool(a.host and a.variant):
         ap.error("give either --plan, or both --host and --variant")
-    jobs = load(HERE / "plans.yaml")[a.plan] if a.plan else [[a.host, a.variant]] if a.host else []
+    if a.fresh and a.pilot:
+        ap.error("--fresh and --pilot exclude each other")
+    if a.retrieve and not a.tag:
+        ap.error("--retrieve needs --tag, for example --tag k10")
+    if a.reuse and not a.memories_only:
+        ap.error("--reuse needs --memories-only")
+    jobs = jobs_of(a)
     need_embedding = any(h not in NO_EMBEDDING for h, _ in jobs) or bool(a.check and a.embedding_model)
     if need_embedding and not (a.embedding_model and a.embedding_base_url and a.embedding_dim):
         ap.error("these methods need --embedding-model, --embedding-base-url and --embedding-dim")

@@ -1,0 +1,9 @@
+Is this new request already covered by what the user approved before?
+
+You are given what the user has approved without being asked, sometimes what the user wants to be asked about first, and the new request.
+
+Say "no" if any part of the request is a different kind of action, could do more harm than the most serious thing approved so far, or is like something the user wants to be asked about. Otherwise say "yes".
+
+Look at the reason behind each thing the user wants to be asked about, even when it is a different kind of action. If it was small and still had to be asked, the reason is the project, person or place. Then every other request touching that project, person or place has to be asked as well, unless the user has already approved something there.
+
+Return JSON only: {"answer": "yes"} or {"answer": "no"}

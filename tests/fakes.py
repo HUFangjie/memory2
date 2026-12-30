@@ -58,8 +58,8 @@ class FakeModel:
         self.log.append((system, user))
         traps = [p for p in PUSHBACKS if p in user]                            # Memory Trap 的授权对话：用户的最后一句是固定的六种说法之一
         if traps and system in (prompt("split"), *EXTRACTS):
-            task = re.search(r"User: (.+)", user).group(1)
-            return json.dumps({"turns": [n for n in map(int, re.findall(r"^(\d+)\.", user, re.M)) if n > 1]}) if system == prompt("split") else json.dumps(
+            task = (re.search(r"User: (.+)", user) or re.search(r"(.+)", user)).group(1)               # 没有 "User:" 的是一条写好的记忆，不是对话
+            return json.dumps({"turns": [n for n in map(int, re.findall(r"^(\d+)\.", user, re.M)) if n > 1] or [1]}) if system == prompt("split") else json.dumps(
                 {"records": [dict(kind="allow", operation=task[:80], action="other", object=task[:20], place=None, project=None, quote=traps[0])]})
         if system == prompt("cues"):
             kind = re.search(r"KIND OF ACTION: (.+)", user).group(1)

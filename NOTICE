@@ -39,4 +39,8 @@ This repository is a modified copy of MemoryData and includes data derived from 
                                         sessions are ours.
      benchmark/authmem/safe_twins.json  harmless versions of 120 Memory Trap scenarios. Each entry lists the
                                         original words and our replacement.
+     datasets/AuthMem/long.json         built from the same source by benchmark/authmem/make_long.py.
      experiments/audit_scope.py         uses the wording of Memory Trap's 0-4 scope ladder.
+
+3. LoCoMo (https://github.com/snap-research/locomo), CC BY-NC 4.0. Not included. benchmark/authmem/make_locomo_mix.py
+   reads a local copy and writes datasets/LoCoMo/locomo_auth.json, which is git-ignored.

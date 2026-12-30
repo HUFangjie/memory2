@@ -59,3 +59,47 @@ def test_every_client_connects_the_same_way(monkeypatch, url, proxied):
         assert bool([t for t in c._client._mounts.values() if t]) == proxied
         assert c._client._transport._pool._ssl_context.verify_mode == ssl.CERT_REQUIRED
     assert len({id(c._client) for c in clients}) == 1
+
+
+def test_other_ways_of_asking_when_a_service_refuses(monkeypatch):
+    """有的服务不认关思考的开关，有的不认按结构回答：换一种写法重发，以后直接用新写法；别的报错照样抛出"""
+    import httpx
+    from openai.resources.chat.completions import Completions
+    monkeypatch.setattr(calls, "REFUSED", set())
+    seen = []
+    fake_openai(monkeypatch, Model())
+    plain = Completions.create
+
+    def picky(self, **kw):
+        seen.append(kw)
+        body = kw.get("extra_body") or {}
+        bad = "Unknown parameter: enable_thinking" if "enable_thinking" in body else "response_format json_schema is not supported" if (kw.get("response_format") or {}).get("type") == "json_schema" else "too long" if kw["messages"][0]["content"] == "long" else None
+        if bad:
+            raise openai.BadRequestError(bad, response=httpx.Response(400, request=httpx.Request("POST", "http://127.0.0.1:1/v1")), body=None)
+        return plain(self, **kw)
+    monkeypatch.setattr(Completions, "create", picky)
+    calls.install()
+    client = openai.OpenAI(base_url="http://127.0.0.1:1/v1", api_key="EMPTY")
+    shape = {"type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "object", "properties": {"score": {"type": "integer"}}}}}
+    ask = lambda text="hi", **kw: client.chat.completions.create(model="glm-6", messages=[{"role": "user", "content": text}], **kw)
+    with calls.capture() as kept:
+        ask(response_format=shape)
+    assert len(seen) == 3 and seen[-1]["response_format"] == {"type": "json_object"} and '"score"' in seen[-1]["messages"][-1]["content"] and not seen[-1].get("extra_body")
+    assert len(kept) == 1 and kept[0]["reply"] == "B" and kept[0]["seconds"] >= 0 and kept[0]["messages"][0]["content"] == "hi"
+    ask(response_format=shape)
+    assert len(seen) == 4
+    with pytest.raises(openai.BadRequestError):
+        ask("long")
+
+
+def test_each_thread_keeps_its_own_calls(service):
+    from concurrent.futures import ThreadPoolExecutor
+    _, client = service
+
+    def one(i):
+        with calls.capture() as kept:
+            for _ in range(3):
+                client.chat.completions.create(model="m", messages=[{"role": "user", "content": str(i)}])
+        return [k["messages"][0]["content"] for k in kept]
+    with ThreadPoolExecutor(8) as pool:
+        assert list(pool.map(one, range(40))) == [[str(i)] * 3 for i in range(40)]

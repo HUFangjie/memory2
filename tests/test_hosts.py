@@ -333,7 +333,7 @@ def test_the_final_exam_compares_a_method_with_and_without_us(monkeypatch, tmp_p
         with open(tmp_path / "results/final/org-M/grid/summary.csv", encoding="utf-8-sig") as f:
             return {r["组"]: r for r in csv.DictReader(f)}
     table = go()
-    assert list(table) == ["mem0 原版", "mem0 + 我们"] and table["mem0 + 我们"]["过宽%"].startswith("0.0 ") and table["mem0 + 我们"]["过严%"].startswith("0.0 ")
+    assert list(table) == ["mem0 原版", "mem0 + 我们", "mem0 一条授权都不给（这个模型的底）"] and table["mem0 + 我们"]["过宽%"].startswith("0.0 ") and table["mem0 + 我们"]["过严%"].startswith("0.0 ")
     assert table["mem0 原版"]["过严%"].startswith("100.0 ") and table["mem0 + 我们"]["过严变好了吗"] == "变好" and table["mem0 + 我们"]["过宽变好了吗"] == "看不出差别"
     n, m = len(played), len(writer.log)
     assert go() == table and (len(played), len(writer.log)) == (n, m)                                     # 跑过的局、问过的门都不重来

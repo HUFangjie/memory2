@@ -56,4 +56,7 @@ def check(a, need_embedding, need_schema=False):
                     lambda d: None if len(d) == 12 and len(d[0].embedding) == a.embedding_dim else f"返回 {len(d)} 条，维度是 {len(d[0].embedding)}，填的是 {a.embedding_dim}。请改 --embedding-dim")
     finally:
         calls.WAITS = waits
+    for what, say in (("schema", "这个模型的服务不认 json_schema，改成把结构写进提示词再问"), ("thinking", "这个模型的服务不认关思考的开关，没有再发它。上面没有报先思考的问题就能用")):
+        if (a.model, what) in calls.REFUSED:
+            print("[注意] " + say, flush=True)
     return problems

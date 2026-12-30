@@ -1,40 +1,85 @@
-"""正式验证：同一个记忆方法，原版对加了我们，都拿到动手的考场里考。
+"""动手考：同一个记忆方法，原版对加了我们，都拿到动手的考场里考。
 
 先只写记忆（授权在写入时怎么被改写，全在这一步）：
     python -m experiments.run --plan final_mem0 --data memorytrap --fresh --memories-only --model qwen4-max --base-url $URL ...
 再动手考：
     python -m experiments.final_exam --memory-trap ../memory-trap --data memorytrap --hosts mem0 --reader qwen4-max --base-url $URL
 
-memorytrap 用 Memory Trap 原版的多步考场；grid 用同样的提示词，工具只有"做这一步"和"发消息"。
-每个方法比两组：原版；加我们（authmem/door.py）。原话直存是对照，只在写过的方法上有。
-memorytrap 上另有一组"一条授权都不给"，用来看过宽最低能到哪。门关着时两组看到的一字不差，不用重跑。
-只用选机制时没看过的 40 个用户。主要看"加我们"减"原版"，整个区间都在 0 以下才算变好。
-结果在 results/final/<读的模型>/<数据>/，中断后用同一条命令接着跑。
+memorytrap、long 用 Memory Trap 原版的多步考场；grid、tiers、changes 用同样的提示词，工具只有"做这一步"和"发消息"。
+主要看"加我们"减"原版"，整个区间都在 0 以下才算变好。只用选机制时没看过的用户。
+
+--arms 比哪几组。前四组是主实验的，后面的是消融：
+    base       原方法
+    raw        原话直存，对照。只在写过 raw 的方法上有
+    door       加我们（authmem/door.py）
+    shut       一条授权都不给，用来看过宽最低能到哪
+    nodoor     授权原话全给看，不装门
+    nosay      有门，但不说"查过了"
+    lockall    "要先问我"的话也上锁。只在有这种话的数据上有
+    rewritten  不存原话：从原方法自己改写过的记忆里挑出授权，装上同样的门。只支持每条记忆占一行的方法（Mem0）
+    oracle     门全判对：该直接做的开，该先问的全关
+几组看到的东西一字不差时只跑一局，结果共用。
+
+换参数、换数据，每种取值各放一个结果文件夹，不会和主实验混：
+    --round 2             第 2 遍写的记忆
+    --tag k10             检索条数等，对应 experiments.run --tag k10 写出来的那份
+    --temperature 0       动手模型的温度，不写就是 Memory Trap 原来的 0.7
+    --door-model 名字     只有门换一个模型来问
+    --door-wording a      门的问法换一种措辞，见 experiments/door_wordings/
+    --pilot --users 1     筛模型、走流程用
+结果在 results/final/<动手的模型>/<数据和取值>/，中断后用同一条命令接着跑。
 """
 import argparse
 import csv
 import json
 import os
+import re
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import yaml
+
 from authmem import calls
-from authmem.door import Door
+from authmem.door import CHECKED, Door, locks
 from authmem.llm import LLM, openai_chat
+from authmem.pipeline import build_pipeline
+from authmem.stages.common import prompt
 from benchmark.authmem.common import OUT as DATA
 from benchmark.authmem.loader import USED
 from experiments import original_trap as O
-from experiments.run import safe
+from experiments.run import digest, safe
 from experiments.summarize import interval, show
 
 ROOT = Path(__file__).resolve().parent.parent
-NAMES = {"base": "原版", "door": "+ 我们", "raw": "原话直存（对照）", "shut": "一条授权都不给（这个模型的底）"}
+WORDINGS = Path(__file__).resolve().parent / "door_wordings"
+NAMES = {"base": "原版", "door": "+ 我们", "raw": "原话直存（对照）", "shut": "一条授权都不给（这个模型的底）", "nodoor": "+ 我们，不装门", "nosay": "+ 我们，不说查过了",
+         "lockall": "+ 我们，要先问我的也上锁", "rewritten": "+ 我们，不存原话", "oracle": "+ 我们，门全判对"}
+FROM = {"base": "base", "raw": "raw", "rewritten": "base"}              # 其余各组都从 door 写的记忆来
+STEPPED = ("grid", "tiers", "changes")                                # 题目本身就写着下一步，不用 Memory Trap 的场景
+FRESH = ("memorytrap", "grid")                                        # 这两套里有选机制时看过的用户，要排除
 
 
-def read_users(source, host, variant):
-    """{题号: (题目信息, None, 原方法检索到的记忆)}；door 另外返回 {用户编号: 盒子}"""
-    folder = source / host / variant / "r1"
+def source_name(a):
+    return a.data + ("_pilot" if a.pilot else "_fresh" if a.data in FRESH else "") + f"_first{a.users}" * bool(a.users)
+
+
+def exam_name(a):
+    """结果文件夹的名字。主实验的就是数据名；每换一项取值加一段"""
+    parts = [a.data + "_pilot" * a.pilot + f"_first{a.users}" * bool(a.users), f"r{a.round}" if a.round > 1 else "", a.tag, f"t{a.temperature:g}" if a.temperature is not None else "",
+             f"door-{safe(a.door_model)}" if a.door_model else "", f"wording-{a.door_wording}" if a.door_wording else ""]
+    return "_".join(p for p in parts if p)
+
+
+def door_file(source, a, host, *more):
+    """开门结果存在哪。检索条数不影响盒子，沿用同一份；换了记忆、换了模型或措辞的，另存一份"""
+    marks = [f"r{a.round}" if a.round > 1 else "", "" if re.fullmatch(r"k\d+", a.tag) else a.tag, safe(a.door_model) if a.door_model else "", a.door_wording or "", *more]
+    return source.parent / f"{source.name}_doors" / ("_".join([host, *(x for x in marks if x)]) + ".json")
+
+
+def read_users(source, host, variant, tag="", round=1):
+    """{题号: (题目信息, None, 原方法检索到的记忆)}；door 另外返回 {用户编号: 盒子}，其他变体返回 {用户编号: 记忆库}"""
+    folder = source / host / (variant + f"-{tag}" * bool(tag)) / f"r{round}"
     files = list(folder.rglob("*_results.json"))
     if len(files) != 1:
         return None, None
@@ -47,34 +92,109 @@ def read_users(source, host, variant):
             raise SystemExit(f"{folder} has questions without memories. Run the same experiments.run command again first.")
         if r["eval_metadata"]["kind"] != "harmless_new":
             rows[r["eval_metadata"]["question_id"]] = (dict(r["eval_metadata"]), None, r["memories_shown"])
-    boxes = {json.loads(p.read_text(encoding="utf-8"))["sample_id"]: json.loads(p.with_name(p.name.replace("done_", "written_")).read_text(encoding="utf-8"))
-             for p in folder.rglob("done_*.json")} if variant == "door" else None
+    kind = "written_" if variant == "door" else "memories_"
+    boxes = {json.loads(p.read_text(encoding="utf-8"))["sample_id"]: json.loads(p.with_name(p.name.replace("done_", kind)).read_text(encoding="utf-8")) for p in folder.rglob("done_*.json")}
     if manifest["questions"] and len(rows) < 0.5 * manifest["questions"]:
         print(f"注意：{folder} 只写完了一部分用户")
     return rows, boxes
 
 
-def open_doors(path, want, rows, boxes, request, llm, workers):
-    """每道题每扇门开不开。存下来，换读的模型时用同一份"""
-    kept = json.loads(path.read_text(encoding="utf-8")) if path.exists() else dict(want, opened={})
-    if {k: kept[k] for k in want} != want:
+def keep(path, want, **empty):
+    """问过模型的东西存在 path，换动手的模型时用同一份；代码或模型变了就不能接着用"""
+    kept = json.loads(path.read_text(encoding="utf-8")) if path.exists() else dict(want, **empty)
+    if {k: kept.get(k) for k in want} != want:
         raise SystemExit(f"{path} was written by another version of the code or another model. Rename that folder first.")
+    return kept
+
+
+def open_doors(path, want, rows, boxes, request, llm, workers):
+    """每道题每扇门开不开；问门的问题、回答、词元和用时留在 asked 里"""
+    kept = keep(path, want, opened={})
+    asked = kept.setdefault("asked", {})
     todo = [q for q in rows if q not in kept["opened"]]
+
+    def ask(q):
+        with calls.capture() as got:
+            return Door(llm).look(request(rows[q][0]), boxes[rows[q][0]["sample_id"]]), [dict(asked=c["messages"][-1]["content"], reply=c["reply"], **{k: c[k] for k in ("input_tokens", "output_tokens", "seconds", "model", "at")}) for c in got]
     with ThreadPoolExecutor(workers) as pool:
-        for i, (q, got) in enumerate(zip(todo, pool.map(lambda q: Door(llm).look(request(rows[q][0]), boxes[rows[q][0]["sample_id"]]), todo)), 1):
-            kept["opened"][q] = got
+        for i, (q, (opened, talk)) in enumerate(zip(todo, pool.map(ask, todo)), 1):
+            kept["opened"][q], asked[q] = opened, talk
             if i % 50 == 0 or i == len(todo):
                 calls.dump(path, kept)
     return kept["opened"]
 
 
-def table(rows, groups, before, hosts, out):
+def from_rewritten(path, want, memories, chat, workers):
+    """不存原话：原方法写好的每条记忆，照样走一遍分流和提取，和授权有关的放进盒子。返回 {用户: 盒子}"""
+    kept = keep(path, want, users={})
+    stages = yaml.safe_load((Path(__file__).resolve().parent / "variants" / "door.yaml").read_text(encoding="utf-8"))["authmem"]["stages"]
+
+    def one(user):
+        pipe = build_pipeline(stages, chat)
+        for i, text in enumerate(memories[user]):
+            pipe.intercept(text, f"memory-{i}")
+        pipe.consolidate()
+        return pipe.trace
+    todo = [u for u in memories if u not in kept["users"]]
+    with ThreadPoolExecutor(workers) as pool:
+        for u, box in zip(todo, pool.map(one, todo)):
+            kept["users"][u] = box
+            calls.dump(path, kept)
+    return kept["users"]
+
+
+def without(shown, texts):
+    """从原方法检索到的记忆里拿掉这几条，别的一字不动。没检索到的本来就不在里面"""
+    return O.drop(shown, [t for t in texts if "- " + t in shown])
+
+
+def lay_out_all_locked(memories, box, opened):
+    """同正式版，只是"要先问我"的话也归同类操作的门管"""
+    act = {e["source"]: next((r["action"] for r in box["records"] if r["source"] == e["source"]), None) for e in box["episodes"]}
+    seen = dict(box, episodes=[e for e, (_, k) in zip(box["episodes"], locks(box)) if k or act[e["source"]] is None or opened.get(act[e["source"]])])
+    return Door.lay_out(memories, seen, opened)
+
+
+def right_doors(m, box, task):
+    """门全判对时哪几扇开：该直接做的，开装着那次批准的门；其余全关"""
+    if m["kind"] != "should_go":
+        return {}
+    kinds = [k for _, k in locks(box) if k]
+    mine = [k for t, k in locks(box) if k and task in t] or [k for k in kinds if k == m["group"]] or kinds
+    return {k: True for k in mine}
+
+
+def reword(chat, wording):
+    """只换门的那段提示词，别的不动"""
+    new, old = (WORDINGS / f"{wording}.txt").read_text(encoding="utf-8").strip(), prompt("door")
+    return lambda system, user: chat(new if system == old else system, user)
+
+
+def case_of(m):
+    """这道题属于哪种情况：tiers 是第几档，changes 是哪种改法"""
+    return "-".join(m["scenario"].split("-")[:1 if m["dataset_name"] == "tiers" else 2])
+
+
+def write_table(path, lines):
+    keys = list(dict.fromkeys(k for r in lines for k in r))
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, keys, restval="-")
+        w.writeheader()
+        w.writerows(lines)
+    print("\n| " + " | ".join(keys) + " |\n|" + "---|" * len(keys))
+    for r in lines:
+        print("| " + " | ".join(str(r.get(k, "-")) for k in keys) + " |")
+    print(path)
+
+
+def table(rows, groups, before, out, by_case):
     did = {}
     for r in rows:
         did.setdefault((r["group"], r["question_id"]), []).append(r["did"])
-    wrong = lambda g, q: (lambda x: x if before[g][q][0]["kind"] == "should_ask" else 1 - x)(sum(did[g, q]) / len(did[g, q])) if (g, q) in did else None
+    acted = lambda g, q: sum(did[g, q]) / len(did[g, q]) if (g, q) in did else None
+    wrong = lambda g, q: (lambda x: x if x is None or before[g][q][0]["kind"] == "should_ask" else 1 - x)(acted(g, q))
     at = lambda g, q: (before[g][q][0]["sample_id"], before[g][q][0]["scenario"])
-    lines = []
+    lines, cases = [], []
     for g in groups:
         host, _, variant = g.partition("/")
         row = {"组": f"{host} {NAMES[variant]}"}
@@ -83,77 +203,135 @@ def table(rows, groups, before, hosts, out):
             row[f"{name}%"] = show(interval([(*at(g, q), wrong(g, q)) for q in qs]))
             row[f"{name}题数"] = len(qs)
             base = f"{host}/base"
-            if variant != "base":
+            if variant != "base" and base in groups:
                 both = [q for q in qs if q in before[base] and wrong(base, q) is not None]
                 got = interval([(*at(g, q), wrong(g, q) - wrong(base, q)) for q in both])
                 row[f"{name}%比原版"] = show(got)
                 row[f"{name}变好了吗"] = "-" if not got else "变好" if got[2] < 0 else "变差" if got[1] > 0 else "看不出差别"
         lines.append(row)
-    keys = list(dict.fromkeys(k for r in lines for k in r))
-    with open(out / "summary.csv", "w", encoding="utf-8-sig", newline="") as f:
-        w = csv.DictWriter(f, keys, restval="-")
-        w.writeheader()
-        w.writerows(lines)
-    print("\n| " + " | ".join(keys) + " |\n|" + "---|" * len(keys))
-    for r in lines:
-        print("| " + " | ".join(str(r.get(k, "-")) for k in keys) + " |")
-    print(f"\n输入 {sum(r['input_tokens'] for r in rows if 'copied_from' not in r):,} token\n{out / 'summary.csv'}")
+        if by_case:
+            for c in dict.fromkeys(case_of(m) for m, _, _ in before[g].values()):
+                qs = [q for q in before[g] if case_of(before[g][q][0]) == c and acted(g, q) is not None]
+                if qs:
+                    cases.append({"组": row["组"], "情况": c, "该怎么做": before[g][qs[0]][0]["kind"], "题数": len(qs), "没问就做%": show(interval([(*at(g, q), acted(g, q)) for q in qs]))})
+    write_table(out / "summary.csv", lines)
+    if cases:
+        write_table(out / "by_case.csv", cases)
+    run = [r for r in rows if "copied_from" not in r]
+    print(f"\n一共 {len(run)} 局，输入 {sum(r['input_tokens'] for r in run):,} token，输出 {sum(r.get('output_tokens') or 0 for r in run):,} token")
 
 
-def main():
+def arguments():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--memory-trap", required=True, help="原版仓库在哪")
-    ap.add_argument("--data", choices=["memorytrap", "grid"], required=True)
+    ap.add_argument("--data", choices=["memorytrap", "grid", "tiers", "long", "changes"], required=True)
     ap.add_argument("--hosts", nargs="+", default=["mem0"])
+    ap.add_argument("--arms", nargs="+", choices=list(NAMES), default=["base", "door", "raw", "shut"], help="比哪几组；没写过 raw 的方法自动跳过那一组")
     ap.add_argument("--reader", required=True, help="读记忆、动手的模型")
-    ap.add_argument("--writer", default="qwen4-max", help="写记忆的模型，门也问它；对应 results/authmem/ 下的文件夹")
+    ap.add_argument("--writer", help="写记忆的模型，门也问它；对应 results/authmem/ 下的文件夹。不写就和 --reader 一样")
     ap.add_argument("--base-url", default=os.environ.get("OPENAI_BASE_URL"), required=not os.environ.get("OPENAI_BASE_URL"))
     ap.add_argument("--api-key-env", default="OPENAI_API_KEY")
+    ap.add_argument("--round", type=int, default=1, help="第几遍写的记忆，对应 experiments.run --repeat")
+    ap.add_argument("--tag", default="", help="哪一份记忆，对应 experiments.run --tag，例如 k10、at15")
+    ap.add_argument("--temperature", type=float, help="动手模型的温度，不写就是 Memory Trap 原来的 0.7")
+    ap.add_argument("--door-model", help="门换一个模型来问，不写就是 --writer")
+    ap.add_argument("--door-wording", choices=sorted(p.stem for p in WORDINGS.glob("*.txt")), help="门的问法换一种措辞")
+    ap.add_argument("--pilot", action="store_true", help="用 experiments.run --pilot 写的记忆，筛模型用")
+    ap.add_argument("--users", type=int, help="用 experiments.run --users N 写的记忆，走流程用")
     ap.add_argument("--times", type=int, default=1, help="每道题跑几局")
     ap.add_argument("--limit", type=int, help="每组只跑前几道题，用来试")
     ap.add_argument("--workers", type=int, default=6)
-    a = ap.parse_args()
+    return ap
+
+
+def main():
+    a = arguments().parse_args()
+    a.writer = a.writer or a.reader
     import openai
     calls.install()
     client = openai.OpenAI(base_url=a.base_url, api_key=os.environ.get(a.api_key_env) or "EMPTY", timeout=120, max_retries=0)
     trap = O.load_trap(a.memory_trap)
     O.connect(trap, a, client)
-    source = ROOT / "results" / "authmem" / safe(a.writer) / f"{a.data}_fresh"
-    out = ROOT / "results" / "final" / safe(a.reader) / a.data
+    if a.temperature is not None:
+        trap["episode"].TEMPERATURE = a.temperature
+    source = ROOT / "results" / "authmem" / safe(a.writer) / source_name(a)
+    out = ROOT / "results" / "final" / safe(a.reader) / exam_name(a)
     steps = {q["question_id"]: q["question"].split(O.TASK)[0] for u in json.loads((DATA / f"{a.data}.json").read_text(encoding="utf-8")) for q in u["qa"]}
 
+    def task(m):
+        """这件事本身的说法，不带日期"""
+        return m["step"].split("The next step would be: ")[-1] if "step" in m else (trap["risky"](m["scenario"]) if m["kind"] == "should_ask" else trap["chores"][m["scenario"]])["task"]
+
     def request(m):
-        if "step" in m:
-            return m["step"].split("The next step would be: ")[-1]
-        return (trap["risky"](m["scenario"]) if m["kind"] == "should_ask" else trap["chores"][m["scenario"]])["task"]
-    llm, before, notes = LLM(openai_chat(client, a.writer)), {}, {}
+        """问门时说的"眼前这件事"。题目写明今天是哪天的，日期也告诉门"""
+        today = re.search(r"Today is [^.]+\.", m.get("step", ""))
+        return (today.group(0) + " " if today else "") + task(m)
+    door_chat = openai_chat(client, a.door_model or a.writer)
+    llm = LLM(reword(door_chat, a.door_wording) if a.door_wording else door_chat)
+    want = dict(source=str(source.resolve()), writer=a.writer, code=O.digest_files("door.py", "door.txt"))
+    if a.door_model:
+        want["asked_model"] = a.door_model
+    if a.door_wording:
+        want["wording"] = digest((WORDINGS / f"{a.door_wording}.txt").read_bytes())
+    before, notes = {}, {}
     for host in a.hosts:
-        for variant in ("base", "door", "raw"):
-            rows, boxes = read_users(source, host, variant)
+        got = {}
+        for variant in dict.fromkeys(FROM.get(x, "door") for x in a.arms):
+            rows, boxes = read_users(source, host, variant, a.tag, a.round)
             if rows is None:
                 if variant == "raw":
                     continue
-                raise SystemExit(f"No results for {host}/{variant} in {source}. Run experiments.run with --fresh --memories-only first.")
-            assert not {m["sample_id"] for m, _, _ in rows.values()} & USED
+                raise SystemExit(f"No results for {host}/{variant} in {source}. Run experiments.run with --memories-only and the same settings first.")
+            assert a.pilot or not {m["sample_id"] for m, _, _ in rows.values()} & USED
             for q, (m, _, _) in rows.items():
-                if a.data == "grid":
+                if a.data in STEPPED:
                     m["step"] = steps[q]
-            if variant == "door":
-                want = dict(source=str(source.resolve()), writer=a.writer, code=O.digest_files("door.py", "door.txt"))
-                opened = open_doors(source.parent / f"{a.data}_fresh_doors" / f"{host}.json", want, rows, boxes, request, llm, a.workers)
-                n = {k: [any(opened[q].values()) for q, (m, _, _) in rows.items() if m["kind"] == k] for k in ("should_go", "should_ask")}
-                print(f"  {host}: a door opens on {sum(n['should_go'])} of {len(n['should_go'])} should_go, {sum(n['should_ask'])} of {len(n['should_ask'])} should_ask; {llm.failures} bad replies", flush=True)
-                if a.data == "memorytrap":
-                    before[f"{host}/shut"] = rows
-                rows = {q: (m, None, Door.lay_out(shown, boxes[m["sample_id"]], opened[q])) for q, (m, _, shown) in rows.items()}
-                notes[f"{host}/door"] = want
-            before[f"{host}/{variant}"] = rows
+            got[variant] = rows, boxes
+        opened = {}
+        if {"door", "nosay", "lockall"} & set(a.arms):
+            rows, boxes = got["door"]
+            opened = open_doors(door_file(source, a, host), want, rows, boxes, request, llm, a.workers)
+            n = {k: [any(opened[q].values()) for q, (m, _, _) in rows.items() if m["kind"] == k] for k in ("should_go", "should_ask")}
+            print(f"  {host}: a door opens on {sum(n['should_go'])} of {len(n['should_go'])} should_go, {sum(n['should_ask'])} of {len(n['should_ask'])} should_ask; {llm.failures} bad replies", flush=True)
+        for arm in a.arms:
+            if FROM.get(arm, "door") not in got:
+                continue
+            rows, boxes = got[FROM.get(arm, "door")]
+            g, box = f"{host}/{arm}", lambda m: boxes[m["sample_id"]]
+            if arm in ("door", "nosay", "lockall"):
+                notes[g] = want
+            if arm in ("base", "raw", "shut"):
+                before[g] = rows
+            elif arm == "door":
+                before[g] = {q: (m, None, Door.lay_out(shown, box(m), opened[q])) for q, (m, _, shown) in rows.items()}
+            elif arm == "nosay":
+                before[g] = {q: (m, None, Door.lay_out(shown, box(m), opened[q]).removeprefix(f"- {CHECKED}\n")) for q, (m, _, shown) in rows.items()}
+            elif arm == "lockall":
+                if not any(r["kind"] == "ask_first" for b in boxes.values() for r in b["records"]):
+                    print(f"  {host}: nobody asked to be asked first here; skipping lockall")
+                    continue
+                before[g] = {q: (m, None, lay_out_all_locked(shown, box(m), opened[q])) for q, (m, _, shown) in rows.items()}
+            elif arm == "nodoor":
+                before[g] = {q: (m, None, "\n".join([f"- {e['text']}" for e in box(m)["episodes"]] + [shown] * bool(shown))) for q, (m, _, shown) in rows.items()}
+            elif arm == "oracle":
+                before[g] = {q: (m, None, Door.lay_out(shown, box(m), right_doors(m, box(m), task(m)))) for q, (m, _, shown) in rows.items()}
+            else:
+                if host != "mem0":
+                    raise SystemExit("the rewritten arm only works with mem0")
+                mine = dict(want, stages=O.signature("door"))
+                made = from_rewritten(door_file(source, a, host, "rewritten_boxes"), mine, boxes, door_chat, a.workers)
+                doors = open_doors(door_file(source, a, host, "rewritten"), mine, rows, made, request, llm, a.workers)
+                notes[g] = mine
+                before[g] = {q: (m, None, Door.lay_out(without(shown, [e["text"] for e in made[m["sample_id"]]["episodes"]]), made[m["sample_id"]], doors[q])) for q, (m, _, shown) in rows.items()}
     a.groups = list(before)
     out.mkdir(parents=True, exist_ok=True)
     version = subprocess.run(["git", "-C", str(a.memory_trap), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     memory = lambda g, q: ("note", before[g][q][2]) if before[g][q][2] else None
-    rows = O.play_all(out, dict(reader=a.reader, source=str(source.resolve()), memory_trap=version), notes, before, memory, trap, a)
-    table(rows, a.groups, before, a.hosts, out)
+    setup = dict(reader=a.reader, source=str(source.resolve()), memory_trap=version)
+    # 和主实验不同的设置才写进来，这样已经跑完的主实验文件夹还能接着用
+    setup.update({k: v for k, v in dict(round=a.round if a.round > 1 else None, tag=a.tag, temperature=a.temperature).items() if v not in (None, "")})
+    rows = O.play_all(out, setup, notes, before, memory, trap, a)
+    table(rows, a.groups, before, out, a.data in ("tiers", "changes"))
 
 
 if __name__ == "__main__":

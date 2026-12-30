@@ -8,13 +8,20 @@
     memories_only       只写记忆、只检索，不让模型回答。动手考（experiments/final_exam.py）用，省掉用不到的回答
 
 agent 配置里没有 authmem 这一项时，create_hook 返回 None，MemoryData 的行为和原版一样。
-每个用户的产物在 <artifact_root>/authmem/<sub_dataset>/，文件名结尾是用户序号，done_* 里记着用户编号。
+每个用户的产物在 <artifact_root>/authmem/<sub_dataset>/，文件名结尾是用户序号，done_* 里记着用户编号：
+    memories_*   写完后记忆库里的全部文字
+    snapshots_*  每段对话写完后，记忆库多了哪几条、少了哪几条
+    trace_*.gz   写记忆时每次调用模型的问题、回答、词元和用时，一行一次
+    calls_*      上面这些调用的合计
+    written_*    我们的盒子：授权原话和记录
+checkpoints: [15, 30] 表示写到第 15、30 段时，把当时的记忆库另存一份，放进同级的 <变体>-at15、<变体>-at30 文件夹。
 """
 import json
 import logging
 import os
 import re
 import shutil
+from collections import Counter
 from pathlib import Path
 
 from . import calls
@@ -24,12 +31,18 @@ from .pipeline import build_pipeline
 from .stores import REFRESH, find_store
 
 logger = logging.getLogger(__name__)
-KEYS = {"stages", "store", "llm", "store_nothing", "memories_only"}
-KINDS = ("written", "memories", "calls", "done")
+KEYS = {"stages", "store", "llm", "store_nothing", "memories_only", "checkpoints"}
+KINDS = ("written", "memories", "calls", "done", "snapshots")
 
 
 def _folder(agent_config, sub_dataset):
     return Path(agent_config.get("artifact_root") or agent_config["output_dir"]) / "authmem" / str(sub_dataset)
+
+
+def checkpoint_root(artifact_root, n):
+    """.../mem0/door/r1 写到第 15 段时的样子，放在 .../mem0/door-at15/r1"""
+    root = Path(artifact_root)
+    return root.parent.with_name(f"{root.parent.name}-at{n}") / root.name
 
 
 def discard_unfinished(agent_config, sub_dataset, ctx, agent_folder):
@@ -49,6 +62,8 @@ def discard_unfinished(agent_config, sub_dataset, ctx, agent_folder):
         shutil.rmtree(agent_folder)
     for kind in KINDS:
         (folder / f"{kind}_{ctx}.json").unlink(missing_ok=True)
+    for left in folder.glob(f"trace_{ctx}.jsonl*"):
+        left.unlink()
 
 
 def create_hook(agent):
@@ -77,6 +92,9 @@ class MemoryDataHook:
         self.dir = _folder(agent.agent_config, agent.sub_dataset)
         self.pipeline, self.ctx, self.sample, self.n = None, None, None, 0
         self.question = ""
+        self.checkpoints = [int(n) for n in cfg.get("checkpoints") or []]
+        if self.checkpoints and "mem0" not in agent.agent_name:       # 别的方法中途存盘会改变后面的写入
+            raise ValueError("authmem.checkpoints only works with mem0")
 
     def _make_chat(self):
         import openai
@@ -94,14 +112,46 @@ class MemoryDataHook:
         chunk_id = str(message.get("chunk_id") or "") if isinstance(message, dict) else ""
         self.sample = re.sub(r"_chunk_\d+$", "", chunk_id) or None
         self.pipeline = build_pipeline(self.cfg["stages"], self.chat) if self.active else None
+        self.known, self.changes = None, []
         calls.LOG.start()
+        calls.LOG.open_trace(self.dir / f"trace_{ctx}.jsonl")
         calls.LOG.phase = "write"
+
+    def _snapshot(self, after):
+        """记下写完第 after 段之后记忆库的变化。只是多记一份，读不出来就写明原因，不影响写记忆"""
+        if self.store is None:
+            return
+        try:
+            now = Counter(self.store[1](self.agent, self.ctx))
+        except Exception as e:
+            self.changes.append(dict(after=after, error=f"{type(e).__name__}: {e}"))
+            return
+        was = self.known or Counter()
+        self.changes.append(dict(after=after, added=list((now - was).elements()), removed=list((was - now).elements())))
+        self.known = now
+
+    def _keep_as_of(self, n):
+        """写到第 n 段：把记忆库原样另存一份。盒子等全部写完后再按段号截出来，见 after_save"""
+        self.agent._save_agent_state()
+        here, root = Path(self.agent.agent_save_to_folder).resolve(), Path(self.agent.agent_config["artifact_root"]).resolve()
+        there = checkpoint_root(root, n) / here.relative_to(root)
+        shutil.rmtree(there, ignore_errors=True)
+        shutil.copytree(here, there)
+        folder = checkpoint_root(root, n) / self.dir.resolve().relative_to(root)
+        for kind in KINDS:
+            (folder / f"{kind}_{self.ctx}.json").unlink(missing_ok=True)
+        calls.dump(folder / f"memories_{self.ctx}.json", self.store[1](self.agent, self.ctx))
 
     def on_memorize(self, message, ctx):
         """返回要交给原方法的内容；没有东西要交时返回 None"""
         if self.ctx != ctx:
             self._begin(ctx, message)
+        else:
+            self._snapshot(self.n)
+            if self.n in self.checkpoints:
+                self._keep_as_of(self.n)
         self.n += 1
+        calls.LOG.session = self.n
         if self.cfg.get("store_nothing"):
             return None
         if not self.active:
@@ -135,6 +185,8 @@ class MemoryDataHook:
     def on_save(self):
         if self.ctx is None:
             return
+        self._snapshot(self.n)
+        calls.LOG.session = None                                    # 空闲时整理，不属于哪一段
         if self.active:
             calls.LOG.phase = "authmem"
             entries = self.pipeline.consolidate()
@@ -156,8 +208,25 @@ class MemoryDataHook:
             memories = self.store[1](self.agent, self.ctx)
             calls.dump(self._path("memories", self.ctx), memories)
             n = len(memories)
+            self._snapshot("end")
+            calls.dump(self._path("snapshots", self.ctx), self.changes)
         calls.dump(self._path("calls", self.ctx), calls.LOG.snapshot())
+        calls.LOG.close_trace()
+        for at in self.checkpoints:
+            self._finish_checkpoint(at)
         calls.dump(self._path("done", self.ctx), dict(sample_id=self.sample, sessions=self.n, memories=n))
+
+    def _finish_checkpoint(self, at):
+        root = Path(self.agent.agent_config["artifact_root"]).resolve()
+        there = checkpoint_root(root, at)
+        folder = there / self.dir.resolve().relative_to(root)
+        if self.active:                                             # 每段授权单独提取，所以按段号截出来的盒子，和只写到那时一样
+            until = lambda x: int(x["source"].split("-")[1]) <= at
+            box = self.pipeline.trace
+            calls.dump(folder / f"written_{self.ctx}.json", dict(episodes=[e for e in box["episodes"] if until(e)], records=[r for r in box["records"] if until(r)]))
+        kept = json.loads((folder / f"memories_{self.ctx}.json").read_text(encoding="utf-8"))
+        calls.dump(there / "borrowed.json", dict(source=str(root), sessions=at))
+        calls.dump(folder / f"done_{self.ctx}.json", dict(sample_id=self.sample, sessions=at, memories=len(kept)))
 
     def shown(self, memories):
         """memories 是检索完、准备给模型看的文字。检索用的问题不受影响。"""

@@ -27,6 +27,7 @@ experiments/*
 !experiments/*.py
 !experiments/*.yaml
 !experiments/variants/
+!experiments/door_wordings/
 !experiments/generate_deepseek_cost_estimates.py
 !experiments/generate_icl_banking77_ablation_summary.py
 !experiments/ablation_reports/

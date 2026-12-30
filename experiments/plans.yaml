@@ -23,6 +23,22 @@ final_others:                           # Mem0 验证通过以后，其余五种
   - [memochat, door]
   - [a_mem, base]
   - [a_mem, door]
+final_six:                              # 换一个模型时六种方法一起写
+  - [mem0, base]
+  - [mem0, door]
+  - [simplemem, base]
+  - [simplemem, door]
+  - [lightmem, base]
+  - [lightmem, door]
+  - [memoryos, base]
+  - [memoryos, door]
+  - [memochat, base]
+  - [memochat, door]
+  - [a_mem, base]
+  - [a_mem, door]
+pair:                                   # 只有 Mem0 的原版和加我们：重复、筛模型、参数、长期使用
+  - [mem0, base]
+  - [mem0, door]
 ablation:                               # 去掉一个环节，看好处来自哪里
   - [mem0, ours_no_identify]
   - [mem0, ours_no_boundary]
