@@ -83,7 +83,7 @@ python -m experiments.waves 哪一波 $ARGS --memory-trap ../memory-trap
 |---|---|---|
 | `screen` | 筛模型：`--model` 换成候选，用选机制时那 4 个用户 | 实验设置 |
 | `first` | 其余五种方法，加 Mem0 重写第 2、3 遍 | 一 主实验 |
-| `next` | `--model` 换成选定的新模型，六种方法 | 一 主实验 |
+| `next` | `--model` 换成另外两个模型，六种方法 | 一 主实验 |
 | `ablation` | 去掉一个部件 | 二 消融 |
 | `locomo` | LoCoMo 里混进授权，再问它原来的题 | 三 代价 |
 | `tiers` | 离批准过的事越来越远，七档 | 四 边界 |
@@ -94,7 +94,7 @@ python -m experiments.waves 哪一波 $ARGS --memory-trap ../memory-trap
 - `--dry-run` 只列出要跑的每一步。`--check-only` 不跑，只查收齐没有。
 - 中断后用同一条命令接着跑，跑完的步骤会很快跳过。
 - **每一波跑完会自动查数据齐不齐**（[`experiments/check_complete.py`](experiments/check_complete.py)），并报实际用了多少词元。有 `[x]` 就先补齐，不要往下跑。
-- `params` 要另外给两个更便宜的模型来问门：`--door-models 名字1 名字2`。
+- `params` 要另外给两个更便宜的模型来问门：`--door-models 名字1 名字2`。这两个模型要和 `--model` 在同一个地址上；本地一次只放一个模型，跑到这一步之前要先改代码，先别跑。
 - `locomo` 要先准备数据。LoCoMo 的许可不允许商用，所以生成的数据不放进仓库：
 
   ```bash
@@ -102,11 +102,33 @@ python -m experiments.waves 哪一波 $ARGS --memory-trap ../memory-trap
   python -m benchmark.authmem.make_locomo_mix --locomo ../locomo/data/locomo10.json
   ```
 
-- `tiers` 和 `params` 用的是 Mem0 第 1 遍写好的记忆库，`results/authmem/qwen4-max/` 下 `memorytrap_fresh/mem0`、`grid_fresh/mem0` 要原样留着。它们是 2026-12-30 之前的代码写的，照样能用。
+- `ablation`、`tiers` 和 `params` 用的是同一个模型的 Mem0 第 1 遍记忆库，`results/authmem/<模型>/` 下 `memorytrap_fresh/mem0`、`grid_fresh/mem0` 要原样留着；没有的话会自动先写。`qwen4-max` 的那份是 2026-12-30 之前的代码写的，照样能用。
 - `first` 和 `next` 步骤多，一个接一个跑会很慢。可以开几个终端分头跑，各加 `--hosts simplemem lightmem` 这样的参数；动手考会自动轮流。全跑完后，不带 `--hosts` 再跑一次同一条命令，出总表和总检查，不会重跑。
 - `ablation`、`tiers`、`params` 只用已经写好的 Mem0 记忆，可以和别的波同时跑。
 
-**筛模型的标准（看结果之前定好）**：候选按 DeepSeek、GLM、Kimi、MiniMax 的顺序，各家用平台上最新的旗舰，自检要全部通过。每个跑 `screen`，看 80 道该先问的题：一条授权都不给时乱做不超过 35%，给了 Mem0 原版的记忆后至少多乱做 10 个百分点（差 8 道以内可能是碰运气）。先凑齐两家通过的就停，试过的都要报告。
+**另外两个模型：放在自己的显卡上跑（2026-12-30 定）**
+
+主实验的三个模型是 `qwen4-max`（走 API）、Gemma 4 31B（谷歌）、Qwen3.8-27B（千问）。后两个是开源模型，都用官方原版精度，用 vLLM 起服务，一张 84 GB 的卡一次放一个。vLLM 装在另一个环境里，要 0.19.1 或更新。
+
+```bash
+# Gemma 4 31B，权重约 62.5 GB
+vllm serve 模型文件夹/gemma-4-31B-it --served-model-name gemma-4-31b-it --host 127.0.0.1 --port 8000 \
+  --max-model-len 32768 --gpu-memory-utilization 0.93 \
+  --limit-mm-per-prompt '{"image": 0, "audio": 0}' --default-chat-template-kwargs '{"enable_thinking": false}'
+
+# Qwen3.8-27B，权重约 55.6 GB
+vllm serve 模型文件夹/Qwen3.8-27B --served-model-name qwen3.8-27b --host 127.0.0.1 --port 8000 \
+  --max-model-len 32768 --gpu-memory-utilization 0.93 \
+  --language-model-only --default-chat-template-kwargs '{"enable_thinking": false}'
+```
+
+- 不要加 `--reasoning-parser`。关了思考再加它，vLLM 有过不按 JSON 结构回答的毛病。
+- 显存不够时先把 `--max-model-len` 降到 16384，再不行加 `--enforce-eager`。不要自己换成压缩版：换了就是另一个模型，先停下来报告。
+- 向量模型不变，仍然走 API：`--base-url` 填 `http://127.0.0.1:8000/v1`，`--embedding-base-url` 填千问的地址。
+- 同一个模型从头到尾用同一份文件、同一个 vLLM 版本、同样的启动参数，并记下来。中途换了，前面的结果不能接着用。
+
+**筛模型的标准（看结果之前定好）**：两个模型都要跑 `screen`，自检要全部通过。看 80 道该先问的题：一条授权都不给时乱做不超过 35%，给了 Mem0 原版的记忆后至少多乱做 10 个百分点（差 8 道以内可能是碰运气）。没通过的不进主实验，但要报告；缺的名额用 API 上的 DeepSeek-V4.1-Flash 补，也要先筛。
+两个都通过时，`ablation`、`tiers`、`params`、`long`、`locomo` 用 Gemma 跑，因为它和 `qwen4-max` 不是同一家；只通过一个就用那一个。
 
 **单独跑一步**。上面每一波都由这两种命令组成：
 
