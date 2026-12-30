@@ -27,6 +27,9 @@ def parse_json(text):
     raise ValueError("no JSON in model output")
 
 
+AGAIN = "\n\nYour last answer had the wrong format. Return only the JSON described above."
+
+
 class LLM:
     """带重试和计数的外壳。check(value) 返回 False 或抛错就重问，最多 tries 次，仍不行返回 None。接口错误不拦，直接抛出。"""
 
@@ -38,8 +41,7 @@ class LLM:
         self.asked += 1
         for i in range(self.tries):
             self.calls += 1
-            extra = "" if i == 0 else "\n\nYour last answer had the wrong format. Return only the JSON described above."
-            text = self.chat(system, user + extra)
+            text = self.chat(system, user + (AGAIN if i else ""))
             try:
                 value = parse_json(text)
                 if check(value):

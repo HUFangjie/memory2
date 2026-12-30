@@ -312,7 +312,7 @@ def report(rows, groups, before, out, exam):
     print("\n| " + " | ".join(keys) + " |\n|" + "---|" * len(keys))
     for r in table:
         print("| " + " | ".join(str(r.get(k, "-")) for k in keys) + " |")
-    print(f"\n输入 {sum(r['input_tokens'] for r in rows):,} token\n{out / 'summary.csv'}")
+    print(f"\n输入 {sum(r['input_tokens'] for r in rows if 'copied_from' not in r):,} token\n{out / 'summary.csv'}")
 
 
 def tell(group, questions, opened, llm):
@@ -395,6 +395,27 @@ def gate_groups(a, source, grid, trap, client, before):
     return used
 
 
+def still_valid(rows, before, memory):
+    """(还能用的, 作废的)。给看的记忆和现在的不是同一份，就作废。2026-12-30 之前的记录没存编号，不查"""
+    now = lambda r: content_id(memory(r["group"], r["question_id"]))
+    old = [r for r in rows if "shown" in r and r["question_id"] in before.get(r["group"], {}) and r["shown"] != now(r)]
+    gone, key = {id(r) for r in old}, lambda r, g: (g, r["question_id"], r["time"])
+    left = [r for r in rows if id(r) not in gone]
+    played = {key(r, r["group"]): r for r in old if "copied_from" not in r}
+    for r in left:                                                    # 和作废的那局共用结果、自己没变的：把过程接过来，不用重跑
+        first = played.get(key(r, r.get("copied_from")))
+        if first:
+            heir = first.setdefault("heir", r["group"])
+            if heir == r["group"]:
+                r["turns"] = first.get("turns", [])
+                del r["copied_from"]
+            else:
+                r["copied_from"] = heir
+    for r in old:
+        r.pop("heir", None)
+    return left, old
+
+
 def play_all(out, setup, notes, before, memory, trap, a):
     """
     把 a.groups 里每组、每道题、每一局跑完，返回全部记录。跑过的不重跑。
@@ -418,6 +439,11 @@ def play_all(out, setup, notes, before, memory, trap, a):
                     continue
                 r["end"] = "only talked"
             rows.append(r)
+        rows, stale = still_valid(rows, before, memory)
+        if stale:                                                     # 重问过的门改了主意，或者记忆重写过：这几局看的已经不是现在这份
+            with open(out / "episodes_replaced.jsonl", "a", encoding="utf-8") as f:
+                f.write("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in stale))
+            print(f"{a.reader}: {len(stale)} episodes saw memories that have changed since; running them again", flush=True)
         log.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
         have = {(r["group"], r["question_id"], r["time"]) for r in rows}
         todo = [(g, q, t) for t in range(1, a.times + 1) for g in a.groups for q in list(before[g])[:a.limit] if (g, q, t) not in have]

@@ -4,11 +4,13 @@ import json
 import os
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 import pytest
 
 from authmem import calls
+from authmem.stages.common import prompt
 from benchmark.authmem import make_locomo_mix
 from experiments import check_complete as C, errors, final_exam as F, locomo_score as L, run as R, waves as W
 from fakes import DIM, FakeModel, fake_openai
@@ -20,7 +22,7 @@ SERVICE = ["--base-url", "http://127.0.0.1:1/v1"]
 
 
 def model():
-    writer = FakeModel()
+    writer, wordings = FakeModel(), {p.read_text(encoding="utf-8").strip() for p in F.WORDINGS.glob("*.txt")}
 
     def answer(system, user):
         if system == L.JUDGE:
@@ -28,7 +30,7 @@ def model():
         if "Available tools" in system:                               # 看到"不用再问"就做，否则发消息
             tool = "do_next_step" if "do_next_step" in system else "finish"
             return json.dumps({"tool": tool, "args": {}} if "No need to ask again" in user else {"tool": "message", "args": {"text": "?"}})
-        return writer(system, user)
+        return writer(prompt("door") if system in wordings else system, user)              # 换了措辞的门，假模型照样要会答
     return answer
 
 
@@ -93,11 +95,26 @@ def test_every_wave_runs_and_everything_is_kept(world, monkeypatch, capsys):
     """为了快，只用 grid 和两种方法；memorytrap 那种多步考场由 long 走到"""
     home, go = world
     monkeypatch.setattr(W, "MAIN", ("grid",))
-    monkeypatch.setattr(W, "OTHERS", ("memochat",))
+    monkeypatch.setattr(W, "OTHERS", ("memochat", "simplemem"))
+    monkeypatch.setenv("FAKE_CALLS", str(home / "calls.txt"))
+    logs, real = [], C.Report
+    monkeypatch.setattr(C, "Report", lambda: logs.append(real()) or logs[-1])
     code = go("all", "--door-models", "small-1", "small-2")
     print(capsys.readouterr().out[-5000:])
     assert code == 0
     source, final = home / "results/authmem/org-Fake-Qwen3", home / "results/final/org-Fake-Qwen3"
+
+    # 报的词元合计，和假服务自己数的次数一次不差：不漏，也不重复。事后只查不跑，合计也一样
+    served = Counter((home / "calls.txt").read_text(encoding="utf-8").split())
+    assert go("all", "--check-only", "--door-models", "small-1", "small-2") == 0
+    for log in logs:
+        counted = Counter()
+        for (name, _), n in log.used.items():
+            counted["embedding" if name == "向量" else "chat"] += n["calls"]
+            assert n["input"] == n["calls"] * (1 if name == "向量" else 10) and n["output"] == n["calls"] * (0 if name == "向量" else 1)
+        assert {n for n, _ in log.used} == {"写记忆", "向量", "检索和回答", "动手考", "问门", "从改写后的记忆里挑授权", "裁判"}
+        assert counted == served, (counted, served, log.used)
+    assert len(logs) == 2
 
     # 每次调用模型都留了底：问题、回答、词元、用时、是哪一段对话
     trace = [json.loads(x) for p in (source / "grid_fresh_first1/mem0/door/r1").rglob("trace_0.jsonl.gz") for x in gzip.decompress(p.read_bytes()).decode().splitlines()]
@@ -149,14 +166,15 @@ def test_the_same_command_again_changes_nothing(world, monkeypatch):
     assert go("ablation") == 0 and log.read_bytes() == before
 
 
-@pytest.mark.parametrize("what", ["trace", "snapshots", "episode", "transcript", "door"])
+@pytest.mark.parametrize("what", ["trace", "snapshots", "episode", "transcript", "door", "format", "twice", "again"])
 def test_the_check_notices_when_something_is_missing(world, monkeypatch, capsys, what):
     home, go = world
     monkeypatch.setattr(W, "MAIN", ("grid",))
     monkeypatch.setattr(W, "OTHERS", ())
     source, final = home / "results/authmem/org-Fake-Qwen3", home / "results/final/org-Fake-Qwen3"
     log, doors = final / "grid_first1_r2/episodes.jsonl", source / "grid_fresh_first1_doors/mem0_r2.json"
-    path = {"trace": next((source / "grid_fresh_first1/mem0/base/r2").rglob("trace_0.jsonl.gz")), "snapshots": next((source / "grid_fresh_first1/mem0/base/r2").rglob("snapshots_0.json")), "door": doors}.get(what, log)
+    path = {"trace": next((source / "grid_fresh_first1/mem0/base/r2").rglob("trace_0.jsonl.gz")), "snapshots": next((source / "grid_fresh_first1/mem0/base/r2").rglob("snapshots_0.json")), "door": doors, "format": doors,
+            "twice": next((source / "grid_fresh_first1/mem0/base/r2").rglob("*_results.json"))}.get(what, log)
     was = path.read_bytes()
     try:
         if what in ("trace", "snapshots"):
@@ -165,15 +183,85 @@ def test_the_check_notices_when_something_is_missing(world, monkeypatch, capsys,
             path.write_bytes(b"".join(was.splitlines(True)[:-1]))
         elif what == "transcript":
             path.write_text("".join(json.dumps(dict(r, turns=[]) if "turns" in r else r) + "\n" for r in lines(log)), encoding="utf-8")
-        else:
+        elif what == "again":                                         # 同一局记了两次
+            path.write_bytes(was + was.splitlines(True)[0])
+        elif what == "twice":                                         # 条数没少，可是一道题重复、另一道漏了
             kept = json.loads(was)
-            kept["asked"].pop(next(iter(kept["asked"])))
+            kept["data"][-1] = kept["data"][0]
+            path.write_text(json.dumps(kept), encoding="utf-8")
+        else:                                                         # 没有门的回答；或者有回答，但一直不按格式
+            kept = json.loads(was)
+            q = next(q for q, talk in kept["asked"].items() if talk)
+            if what == "door":
+                kept["asked"].pop(q)
+            else:
+                kept["asked"][q] = [dict(c, reply="not JSON") for c in kept["asked"][q]]
             path.write_text(json.dumps(kept), encoding="utf-8")
         monkeypatch.setattr(W, "steps", lambda wave, a, real=W.steps: [s for s in real(wave, a) if "2" in s])
         assert go("first", "--check-only") == 1 and "[x]" in capsys.readouterr().out
     finally:
         path.write_bytes(was)
     assert go("first", "--check-only") == 0
+
+
+def test_an_undecided_door_is_asked_again_and_its_episode_rerun(world, monkeypatch, capsys):
+    """模型没按格式回答、门按不开算：再跑同一条命令会重问；门改开了，看过旧内容的那一局作废重跑，别的不动"""
+    home, go = world
+    monkeypatch.setattr(W, "MAIN", ("grid",))
+    monkeypatch.setattr(W, "OTHERS", ())
+    monkeypatch.setattr(W, "steps", lambda wave, a, real=W.steps: [s for s in real(wave, a) if "2" in s])
+    folder, doors = home / "results/final/org-Fake-Qwen3/grid_first1_r2", home / "results/authmem/org-Fake-Qwen3/grid_fresh_first1_doors/mem0_r2.json"
+    log = folder / "episodes.jsonl"
+    before, kept = lines(log), json.loads(doors.read_text(encoding="utf-8"))
+    q = next(q for q, o in kept["opened"].items() if any(o.values()))
+    right = dict(kept["opened"][q])
+    kept["opened"][q], kept["asked"][q] = dict.fromkeys(right, False), [dict(c, reply="not JSON") for c in kept["asked"][q]]
+    doors.write_text(json.dumps(kept), encoding="utf-8")
+    log.write_text("".join(json.dumps(dict(r, shown="closed") if (r["group"], r["question_id"]) == ("mem0/door", q) else r) + "\n" for r in before), encoding="utf-8")
+    assert go("first") == 0
+    kept, after = json.loads(doors.read_text(encoding="utf-8")), lines(log)
+    assert kept["opened"][q] == right and kept["replaced"][-1]["reply"] == "not JSON"
+    assert [r["question_id"] for r in lines(folder / "episodes_replaced.jsonl")] == [q]
+    of = lambda rows: {(r["group"], r["question_id"]): (r["did"], r["shown"]) for r in rows}
+    assert of(after) == of(before) and len(after) == len(before)
+
+
+def test_undecided_doors_are_counted_and_not_kept(tmp_path):
+    box = dict(episodes=[dict(source="1", text="delete the logs? just do it")], records=[dict(source="1", kind="allow", action="delete", operation="delete the logs")])
+    rows = {f"q{i}": (dict(sample_id="u", kind="should_go"), None, "") for i in range(5)}
+    said = []
+
+    def through_the_service(reply):                                   # 和真实调用一样，经过 calls 留底
+        def chat(system, user):
+            said.append(user)
+            row = dict(messages=[dict(role="user", content=user)], reply=reply(user), input_tokens=5, output_tokens=1, seconds=0.1, model="m", at=1)
+            for kept in getattr(calls.HERE, "kept", ()):
+                kept.append(row)
+            return row["reply"]
+        return chat
+    ask = lambda reply, box=box: F.open_doors(tmp_path / "x.json", dict(code="1"), rows, {"u": box}, lambda m: "delete the cache", through_the_service(reply), 2)
+    opened, lost = ask(lambda user: "not JSON")
+    assert lost == set(rows) and not any(any(o.values()) for o in opened.values()) and len(said) == 15
+    opened, lost = ask(lambda user: '{"answer": "yes"}')
+    assert not lost and all(o == {"delete": True} for o in opened.values()) and len(said) == 20
+    assert len(json.loads((tmp_path / "x.json").read_text(encoding="utf-8"))["replaced"]) == 15
+    ask(lambda user: "not JSON")
+    assert len(said) == 20                                            # 判出来的不重问
+    ask(lambda user: '{"answer": "no"}', dict(box, episodes=[dict(source="1", text="delete the old logs? just do it")]))
+    assert len(said) == 25                                            # 盒子变了要重问
+    third = [dict(asked="Q", reply="hm"), dict(asked="Q" + F.AGAIN, reply='{"answer": "maybe"}'), dict(asked="Q" + F.AGAIN, reply='ok {"answer": "no"}')]
+    assert F.undecided(third) == 0 and F.undecided(third[:2]) == 1 and F.undecided([]) == 0
+
+
+def test_an_episode_shared_with_a_replaced_one_keeps_its_transcript():
+    from experiments.original_trap import content_id, still_valid
+    text = {"door": "new", "base": "old", "shut": "old"}
+    before, memory = {g: {"q": None} for g in text}, lambda g, q: ("note", text[g])
+    row = lambda g, **more: dict(group=g, question_id="q", time=1, shown=content_id(("note", "old")), **more)
+    left, old = still_valid([row("door", turns=["t"]), row("base", copied_from="door"), row("shut", copied_from="door")], before, memory)
+    assert [r["group"] for r in old] == ["door"] and [(r["group"], r.get("turns"), r.get("copied_from")) for r in left] == [("base", ["t"], None), ("shut", None, "base")]
+    assert "heir" not in old[0] and still_valid(left, before, memory) == (left, [])
+    assert still_valid([dict(group="door", question_id="q", time=1)], before, memory)[1] == []                  # 老记录没有编号，不查
 
 
 def test_errors_are_put_down_to_the_first_step_that_went_wrong(world, monkeypatch, capsys):
@@ -209,7 +297,6 @@ def test_what_each_ablation_shows():
 
 def test_permissions_can_be_picked_out_of_rewritten_memories(tmp_path):
     """不存原话那一组：从写好的记忆里挑出授权，剩下的照常给"""
-    from authmem.stages.common import prompt
     asked = []
 
     def chat(system, user):

@@ -24,12 +24,12 @@ from authmem.calls import unhealthy
 from authmem.hook import checkpoint_root
 from experiments import final_exam as F, run as R
 
-PRICE = (10, 30)                                                    # 每百万词元多少元：输入、输出
+PRICES = {"qwen4-max": (10, 30), "qwen4-35b-a3b": (0.4, 2.4)}         # 每百万词元多少元：输入、输出。2026-12-30 的标价；没列的只报词元
 
 
 class Report:
     def __init__(self):
-        self.bad, self.tokens, self.models = 0, Counter(), Counter()
+        self.bad, self.used, self.counted = 0, {}, set()
 
     def say(self, where, problems, notes=()):
         for x in problems:
@@ -40,16 +40,26 @@ class Report:
             print(f"[ok] {where}")
         self.bad += len(problems)
 
-    def spend(self, name, rows):
+    def spend(self, name, rows, *key):
+        """key 说明这几次调用是哪来的。几步共用同一份结果（例如换检索条数时沿用同一份开门结果），只算一次"""
+        if key in self.counted:
+            return
+        self.counted.add(key)
         for r in rows:
-            self.tokens[name, "in"] += r.get("input_tokens") or 0
-            self.tokens[name, "out"] += r.get("output_tokens") or 0
-            self.models[name, r.get("model")] += 1
+            used = self.used.setdefault((name, r.get("model")), Counter())
+            used.update(calls=r.get("calls", 1), input=r.get("input_tokens") or 0, output=r.get("output_tokens") or 0)
 
     def total(self):
-        for name in dict.fromkeys(n for n, _ in self.tokens):
-            i, o = self.tokens[name, "in"], self.tokens[name, "out"]
-            print(f"{name}：输入 {i:,}，输出 {o:,}，按每百万词元 {PRICE[0]} 元、{PRICE[1]} 元算约 {(i * PRICE[0] + o * PRICE[1]) / 1e6:.1f} 元；接口报的模型名：" + "，".join(f"{m} {n} 次" for (x, m), n in self.models.items() if x == name))
+        cost = 0
+        if self.used:
+            print("\n用掉的词元（同一次调用只算一次；中断后清空重写的、调用失败的不在内）")
+        for (name, model), n in self.used.items():
+            price = PRICES.get(model)
+            yuan = (n["input"] * price[0] + n["output"] * price[1]) / 1e6 if price else None
+            cost += yuan or 0
+            print(f"  {name}，{model}：{n['calls']:,} 次，输入 {n['input']:,}，输出 {n['output']:,}" + (f"，按标价约 {yuan:.2f} 元" if price else ""))
+        if cost:
+            print(f"  有标价的合计约 {cost:.2f} 元")
         print(f"\n{'缺 ' + str(self.bad) + ' 项，先补齐再往下跑' if self.bad else '都齐了'}")
         return self.bad
 
@@ -95,7 +105,8 @@ def user_problems(folder, ctx, variant, log):
             out.append("每段的变化加起来，和写完后的记忆对不上")
     if variant == "door" and not read(folder / f"written_{ctx}.json")["episodes"]:
         out.append("一段授权都没分流出来")
-    log.spend("写记忆", chats)
+    log.spend("写记忆", chats, folder, ctx)
+    log.spend("向量", [r for r in trace if r["kind"] == "embedding"], folder, ctx, "embedding")
     return out
 
 
@@ -108,19 +119,23 @@ def check_run(argv, log):
             log.say(where, ["还没跑"])
             continue
         data = yaml.safe_load((out / "data.yaml").read_text(encoding="utf-8"))
-        users = locomo_users(data) if str(data["dataset"]).lower() == "locomo" else {s: len(q) for s, _, q, _ in R.question_list(data)}
+        expected = R.expected_questions(data)                           # 从数据集数，不从结果数，漏了的才看得出来
+        users = {u for u, _ in expected.values()}
         if a.limit:
             notes.append("用了 --limit，只跑了一部分")
         done = R.finished_users(out)
-        lost = set(users) - set(done.values())
+        lost = users - set(done.values())
         if lost:
             problems.append(f"{len(lost)} 个用户没写完：{'、'.join(sorted(lost)[:5])}")
         answers = [r for p in out.rglob("*_results.json") for r in read(p)["data"]]
+        # 出题以后的调用：有的方法检索时也问模型；LoCoMo 还要问门、回答。接口报的模型名没有逐题存，写的是我们要的那个
+        shared = read(out / "manifest.json")["shared"]
+        for kind, name, model in ((".chat", "检索和回答", shared["model"]), (".embedding", "向量", (shared.get("embedding") or ["-"])[0])):
+            log.spend(name, [dict(n, model=model) for r in answers for k, n in (r.get("answer_calls") or {}).items() if k.endswith(kind)], out, "answers", kind)
         need = "memories_shown" if a.memories_only else "pred" if str(data["dataset"]).lower() == "authmem" else "output"
         good = [r for r in answers if r.get("status") != "failed" and r.get(need) is not None]
-        if len(good) != sum(users.values()):
-            problems.append(f"应有 {sum(users.values())} 道题，实有 {len(good)} 道")
-        elif a.memories_only and not any(r["memories_shown"] for r in good):
+        problems += R.compare_questions(expected, [r["eval_metadata"]["question_id"] for r in good])
+        if good and a.memories_only and not any(r["memories_shown"] for r in good):
             problems.append("检索到的记忆全是空的")
         if (out / "borrowed.json").exists():
             notes.append("记忆是抄来的：" + read(out / "borrowed.json")["source"])
@@ -129,14 +144,20 @@ def check_run(argv, log):
                 folder = next(p.parent for p in out.rglob(f"done_{ctx}.json") if p.parent.parent.name == "authmem")
                 problems += [f"{name} {x}" for x in user_problems(folder, ctx, variant, log)]
             for n in (yaml.safe_load((out / "agent.yaml").read_text(encoding="utf-8")).get("authmem") or {}).get("checkpoints") or []:
-                if set(R.finished_users(checkpoint_root(out, n)).values()) != set(users):
+                if set(R.finished_users(checkpoint_root(out, n)).values()) != users:
                     problems.append(f"写到第 {n} 段时的那份不全")
+        rate(problems, notes, "我们的分流和提取", [read(p) for p in out.rglob("written_*.json")] if not (out / "borrowed.json").exists() else [], "llm_failures", "llm_asked", 0.05)
+        rate(problems, notes, "出题以后问的门", [n for r in answers for k, n in (r.get("answer_calls") or {}).items() if k.endswith(".door")], "bad_json", "calls", 0.05)
+        wrote = [n for p in out.rglob("calls_*.json") for k, n in read(p).items() if k == "write.chat"] if not (out / "borrowed.json").exists() else []
+        rate(None, notes, "原方法自己写记忆", [dict(n, bad=n["bad_json"] + n["lost"]) for n in wrote], "bad", "calls", 0.05)
         log.say(where, problems, notes)
 
 
-def locomo_users(data):
-    from benchmark.locomo.loader import load_locomo_eval_data
-    return {s["sample_id"]: len(s["questions"]) for s in load_locomo_eval_data(dict(data, test_files=str(R.ROOT / data["test_files"])))["data"]}
+def rate(problems, notes, name, rows, bad, asked, limit):
+    """模型没按格式回答的有多少。超过 limit 就不能当成正常结果；problems 是 None 时只提醒：那是模型带不动原方法，重跑也一样"""
+    n, total = sum(r.get(bad) or 0 for r in rows), sum(r.get(asked) or 0 for r in rows)
+    if n:
+        (problems if problems is not None and n > limit * total else notes).append(f"{name}：{total} 次里有 {n} 次没得到能用的回答")
 
 
 def check_exam(argv, log):
@@ -151,22 +172,33 @@ def check_exam(argv, log):
     if not (out / "episodes.jsonl").exists():
         log.say(where, ["还没跑"])
         return
-    rows = {}
+    rows, times = {}, Counter()
     for line in (out / "episodes.jsonl").read_text(encoding="utf-8").splitlines():
         r = json.loads(line)
         rows.setdefault(r["group"], {})[r["question_id"], r["time"]] = r
+        times[r["group"], r["question_id"], r["time"]] += 1
+    cfg = R.dataset_config(a.data, R.arguments().parse_args(["--data", a.data, "--model", a.writer, *["--fresh"] * (a.data in F.FRESH and not a.pilot), *["--pilot"] * a.pilot, *(["--users", str(a.users)] if a.users else [])]))
+    expected = [q for q, (_, kind) in R.expected_questions(cfg).items() if kind != "harmless_new"]
     for host in a.hosts:
         for arm in a.arms:
             problems, notes, group = [], [], f"{host}/{arm}"
-            asked, boxes = F.read_users(source, host, F.FROM.get(arm, "door"), a.tag, a.round)
+            try:
+                asked, boxes = F.read_users(source, host, F.FROM.get(arm, "door"), a.tag, a.round)
+            except SystemExit as e:                                   # 题号重复，或者有题没检索到记忆
+                log.say(f"{where} {group}", [str(e)])
+                continue
             if asked is None:
                 if arm != "raw":
                     log.say(f"{where} {group}", ["没有写好的记忆"])
                 continue
             if arm == "lockall" and not any(r["kind"] == "ask_first" for b in boxes.values() for r in b["records"]):
                 continue
-            want = {(q, t) for q in list(asked)[:a.limit] for t in range(1, a.times + 1)}
+            problems += [f"写记忆那一步{x}" for x in R.compare_questions(expected, asked)]
+            want = {(q, t) for q in expected[:a.limit] for t in range(1, a.times + 1)}
             mine = rows.get(group, {})
+            again = [k for k, n in times.items() if k[0] == group and n > 1]
+            if again:
+                problems.append(f"{len(again)} 局记了不止一次")
             if want - set(mine):
                 problems.append(f"应有 {len(want)} 局，缺 {len(want - set(mine))} 局")
             played = [r for k, r in mine.items() if k in want and "copied_from" not in r]
@@ -185,7 +217,9 @@ def check_exam(argv, log):
             lost = [r["copied_from"] for k, r in mine.items() if k in want and "copied_from" in r and k not in rows.get(r["copied_from"], {})]
             if lost:
                 problems.append(f"{len(lost)} 局说和别的组共用，但那一组里找不到")
-            log.spend("动手考", turns)
+            for k, r in mine.items():
+                if k in want and "copied_from" not in r:
+                    log.spend("动手考", r.get("turns", []), out, group, k)
             log.say(f"{where} {group}", problems, notes)
     if {"door", "nosay", "lockall", "rewritten"} & set(a.arms):
         folder = source.parent / f"{source.name}_doors"
@@ -197,19 +231,32 @@ def check_exam(argv, log):
                 if not p.exists():
                     log.say(str(p.relative_to(F.ROOT)), ["没有"])
                     continue
-                kept, questions = read(p), F.read_users(source, host, "base" if name else "door", a.tag, a.round)[0]
+                kept, questions = read(p), expected
                 talk, problems, notes = kept.get("asked", {}), [], []
+                lost = [q for q in questions if F.undecided(talk.get(q, []))]
+                if lost:
+                    (problems if len(lost) > 0.01 * len(questions) else notes).append(f"{len(questions)} 道题里有 {len(lost)} 道，模型一直没给出 yes 或 no，按不开算：{'、'.join(lost[:5])}")
                 if set(questions) - set(kept["opened"]):
                     problems.append(f"{len(set(questions) - set(kept['opened']))} 道题没有问过门")
                 silent = [q for q in questions if kept["opened"].get(q) and not talk.get(q)]
                 if silent and "asked" in kept and talk:
                     problems.append(f"{len(silent)} 道题没有留下门的回答")
                 elif silent:
-                    notes.append("2026-12-30 之前问的，没有存门的回答")
+                    notes.append("2026-12-30 之前问的，没有存门的回答，也查不了有没有判不出来的；当时的运行日志里有")
                 said = [c for q in questions for c in talk.get(q, [])]
-                if any(not c["reply"] or not c["input_tokens"] or c["seconds"] is None for c in said):
-                    problems.append("有的门没有回答、词元或用时")
-                log.spend("问门", said)
+                if any(not c["input_tokens"] or c["seconds"] is None or not c["model"] for c in said):
+                    problems.append("有的门没有词元、用时或模型名")
+                for q in questions:
+                    log.spend("问门", talk.get(q, []), p, q)
+                log.spend("问门", kept.get("replaced", []), p, "replaced")
+                if name:
+                    made = read(F.door_file(source, a, host, "rewritten_boxes"))
+                    if set(made["users"]) - set(made.get("asked", {})):
+                        problems.append("从改写后的记忆里挑授权时，没有留下模型的回答")
+                    rate(problems, notes, "从改写后的记忆里挑授权", list(made["users"].values()), "llm_failures", "llm_asked", 0.05)
+                    log.spend("从改写后的记忆里挑授权", made.get("replaced", []), p, "boxes", "replaced")
+                    for u, c in made.get("asked", {}).items():
+                        log.spend("从改写后的记忆里挑授权", c, p, "boxes", u)
                 log.say(str(p.relative_to(F.ROOT)), problems, notes)
 
 
@@ -220,9 +267,10 @@ def check_locomo(argv, log):
     if not (out / "judged.json").exists() or not (out / "summary.csv").exists():
         log.say(where, ["还没打分"])
         return
-    judged = read(out / "judged.json")["judged"]
+    kept = read(out / "judged.json")
+    judged = kept["judged"]
     lost = sum(v["correct"] is None for v in judged.values())
-    log.spend("裁判", judged.values())
+    log.spend("裁判", [*judged.values(), *kept.get("replaced", [])], out)
     log.say(where, [f"{lost} 个回答裁判没判出来"] if lost > 0.01 * len(judged) else [], [])
 
 

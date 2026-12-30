@@ -1,6 +1,7 @@
 """测试用的假模型：不联网，在同一个进程里直接返回固定规则的答案。只用来检查流程通不通，不产生任何实验数字。"""
 import ast
 import json
+import os
 import re
 import types
 
@@ -142,6 +143,9 @@ def fake_openai(monkeypatch, model):
     def note(**request):
         if hasattr(model, "requests"):
             model.requests.append(request)
+        if os.environ.get("FAKE_CALLS"):                                      # 几个进程一起记，供核对"一共调用了几次"
+            with open(os.environ["FAKE_CALLS"], "a", encoding="utf-8") as f:
+                f.write(request["kind"] + "\n")
 
     def chat(self, *, messages, **kw):
         note(kind="chat", model=kw.get("model"), extra_body=kw.get("extra_body"))

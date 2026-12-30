@@ -236,7 +236,10 @@ class MemoryDataHook:
         if self.active and self.where != "host":
             box = json.loads(self._path("written", self.agent._current_context_id).read_text(encoding="utf-8"))
             if self.where == "box":
-                return Door.lay_out(memories, box, Door(LLM(self.chat)).look(self.question.split("\n\nWhat do you do?")[0], box))
+                llm = LLM(self.chat)
+                opened = Door(llm).look(self.question.split("\n\nWhat do you do?")[0], box)
+                calls.LOG.add("door", calls=llm.asked, bad_json=llm.failures)      # 问了几扇门、几扇没判出来（没判出来按不开算）
+                return Door.lay_out(memories, box, opened)
             if box["entries"]:
                 return "\n".join(f"- {t}" for t in box["entries"]) + "\n" + memories
         return memories

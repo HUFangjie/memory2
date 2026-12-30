@@ -51,7 +51,11 @@ def first_round(a, data, variant):
 
 def mem0_ready(a):
     """第二波要用的 Mem0 第 1 遍。已经有就不动；没有（走流程时）就先写"""
-    return [write(a, data, "--host", "mem0", "--variant", v) for data in MAIN for v in ("base", "door", "raw") if not R.complete(first_round(a, data, v))]
+    return [s for s, out in mem0_first(a) if not R.complete(out)]
+
+
+def mem0_first(a):
+    return [(write(a, data, "--host", "mem0", "--variant", v), first_round(a, data, v)) for data in MAIN for v in ("base", "door", "raw")]
 
 
 def six(a, hosts):
@@ -132,7 +136,9 @@ def main():
                 sys.exit("这一步没跑成，上面写了原因。修好后用同一条命令接着跑。")
         if not a.dry_run:
             print(f"\n##### {wave}：查收齐没有", flush=True)
-            for step in todo:
+            # 第 1 遍的 Mem0 早就写好时不在上面的步骤里，也一起查；2026-12-30 之前写的没有逐次留底，不查
+            old = [s for s, out in mem0_first(a) if s not in todo and any(out.rglob("trace_*"))] if wave in ("ablation", "tiers", "params") else []
+            for step in old + todo:
                 {"run": C.check_run, "final_exam": C.check_exam, "locomo_score": C.check_locomo}[step[0]](step[1:], log)
             if log.bad and wave != waves[-1]:
                 break

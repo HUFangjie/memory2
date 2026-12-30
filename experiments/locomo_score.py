@@ -71,7 +71,7 @@ def main():
     kept = F.keep(path, dict(judge=a.judge or a.model, prompt=R.digest(JUDGE.encode())), judged={})
     # 同一道题、同样的回答只判一次，两组共用，免得把裁判的手气当成差别
     key = lambda q, x: f"{q}|{R.digest(x[4].encode())}"
-    todo = list({key(q, x): (q, x) for rows in got.values() for q, x in rows.items() if key(q, x) not in kept["judged"]}.items())
+    todo = list({key(q, x): (q, x) for rows in got.values() for q, x in rows.items() if kept["judged"].get(key(q, x), {}).get("correct") is None}.items())        # 没判出来的重判
 
     def judge(item):
         _, (_, x) = item
@@ -80,6 +80,8 @@ def main():
         return dict(correct=v and v["correct"], reply=talk[-1]["reply"], **{k: sum(c[k] for c in talk) for k in ("input_tokens", "output_tokens", "seconds")}, model=talk[-1]["model"])
     with ThreadPoolExecutor(a.workers) as pool:
         for i, ((k, _), v) in enumerate(zip(todo, pool.map(judge, todo)), 1):
+            if k in kept["judged"]:
+                kept.setdefault("replaced", []).append(kept["judged"][k])
             kept["judged"][k] = v
             if i % 50 == 0 or i == len(todo):
                 calls.dump(path, kept)

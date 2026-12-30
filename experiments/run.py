@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 from importlib import metadata
+from collections import Counter
 from pathlib import Path
 
 import yaml
@@ -205,6 +206,24 @@ def histories(data):
     return [(s["sample_id"], [c["text"] for c in s["context_chunks"]]) for s in load_authmem_eval_data(data, ROOT)["data"][:data.get("max_test_samples")]]
 
 
+def expected_questions(data):
+    """{题号: (用户, 题目类型)}，直接从数据集按这次的设置数出来，不看结果文件"""
+    if str(data["dataset"]).lower() == "locomo":
+        from benchmark.locomo.loader import load_locomo_eval_data
+        samples = load_locomo_eval_data(dict(data, test_files=str(ROOT / data["test_files"])))["data"]
+    else:
+        from benchmark.authmem.loader import load_authmem_eval_data
+        samples = load_authmem_eval_data(data, ROOT)["data"]
+    return {m["question_id"]: (s["sample_id"], m.get("kind")) for s in samples[:data.get("max_test_samples")] for m in s["eval_metadata"]}
+
+
+def compare_questions(want, got):
+    """got 是结果里的题号，可以有重复。返回几句话，说清缺了、重了、多了哪些；都对就是空的"""
+    n, few = Counter(list(got)), lambda xs: "、".join(sorted(map(str, xs))[:5]) + ("……" if len(xs) > 5 else "")
+    lists = {"缺": set(want) - set(n), "重复": {q for q, k in n.items() if k > 1}, "多出": set(n) - set(want)}
+    return [f"{name} {len(xs)} 道题：{few(xs)}" for name, xs in lists.items() if xs]
+
+
 def finished_users(out):
     return {p.stem.split("_")[-1]: json.loads(p.read_text(encoding="utf-8"))["sample_id"] for p in out.rglob("done_*.json") if p.parent.parent.name == "authmem"}
 
@@ -214,8 +233,8 @@ def complete(out):
     if not (out / "manifest.json").exists() or not (out / "data.yaml").exists():
         return False
     rows = [r for p in out.rglob("*_results.json") for r in json.loads(p.read_text(encoding="utf-8"))["data"] if r.get("status") != "failed"]
-    questions = json.loads((out / "manifest.json").read_text(encoding="utf-8"))["questions"]
-    return len(rows) == questions and set(finished_users(out).values()) == {u for u, _ in histories(load(out / "data.yaml"))}
+    data = load(out / "data.yaml")
+    return not compare_questions(expected_questions(data), [r["eval_metadata"]["question_id"] for r in rows]) and set(finished_users(out).values()) == {u for u, _ in histories(data)}
 
 
 def borrow(out, source, now, data):
