@@ -138,7 +138,9 @@ def check_run(argv, log):
         if good and a.memories_only and not any(r["memories_shown"] for r in good):
             problems.append("检索到的记忆全是空的")
         if (out / "borrowed.json").exists():
-            notes.append("记忆是抄来的：" + read(out / "borrowed.json")["source"])
+            bad, more = copied_problems(out, log)
+            problems += bad
+            notes += more
         else:
             for ctx, name in sorted(done.items()):
                 folder = next(p.parent for p in out.rglob(f"done_{ctx}.json") if p.parent.parent.name == "authmem")
@@ -149,6 +151,7 @@ def check_run(argv, log):
         rate(problems, notes, "我们的分流和提取", [read(p) for p in out.rglob("written_*.json")] if not (out / "borrowed.json").exists() else [], "llm_failures", "llm_asked", 0.05)
         rate(problems, notes, "出题以后问的门", [n for r in answers for k, n in (r.get("answer_calls") or {}).items() if k.endswith(".door")], "bad_json", "calls", 0.05)
         wrote = [n for p in out.rglob("calls_*.json") for k, n in read(p).items() if k == "write.chat"] if not (out / "borrowed.json").exists() else []
+        rate(None, notes, "原方法自己写记忆，因为太长被截断", wrote, "cut_off", "calls", 0.05)
         rate(None, notes, "原方法自己写记忆", [dict(n, bad=n["bad_json"] + n["lost"]) for n in wrote], "bad", "calls", 0.05)
         log.say(where, problems, notes)
 
@@ -158,6 +161,32 @@ def rate(problems, notes, name, rows, bad, asked, limit):
     n, total = sum(r.get(bad) or 0 for r in rows), sum(r.get(asked) or 0 for r in rows)
     if n:
         (problems if problems is not None and n > limit * total else notes).append(f"{name}：{total} 次里有 {n} 次没得到能用的回答")
+
+
+def copied_problems(out, log):
+    """抄来的记忆库：和来源现在的是不是同一份，检索结果是不是从这一份里检索的"""
+    info, now, bad = read(out / "borrowed.json"), R.store_ids(out), []
+    if not (out / "retrieved_from.json").exists() or read(out / "retrieved_from.json") != now:
+        bad.append("检索结果不是从现在这份记忆里来的，用同一条命令重跑会重新检索")
+    source = Path(info["source"])
+    if not source.exists():
+        return bad, [f"找不到来源 {source}，没法核对"]
+    if "sessions" not in info:
+        if R.store_ids(source) != now:
+            bad.append("来源的记忆后来重写过，用同一条命令重跑会重新抄")
+        return bad, ["记忆是抄来的：" + info["source"]]
+    # 长历史中途存的那几份：拿来源每段对话的变化重新加一遍，盒子按段号重新截一遍
+    for p in out.rglob("memories_*.json"):
+        there, kept = source / p.parent.relative_to(out), Counter()
+        for x in read(there / p.name.replace("memories_", "snapshots_")):
+            if x["after"] != "end" and x["after"] <= info["sessions"]:
+                kept.update(x["added"])
+                kept.subtract(x["removed"])
+        box = there / p.name.replace("memories_", "written_")
+        until = [e for e in read(box)["episodes"] if int(e["source"].split("-")[1]) <= info["sessions"]] if box.exists() else None
+        if +kept != Counter(read(p)) or box.exists() and read(p.with_name(box.name))["episodes"] != until:
+            bad.append(f"{p.stem} 和来源写到第 {info['sessions']} 段时对不上，重跑写长历史的那条命令")
+    return bad, []
 
 
 def check_exam(argv, log):
@@ -172,106 +201,152 @@ def check_exam(argv, log):
     if not (out / "episodes.jsonl").exists():
         log.say(where, ["还没跑"])
         return
+    lines = lambda name: [json.loads(x) for x in (out / name).read_text(encoding="utf-8").splitlines()] if (out / name).exists() else []
     rows, times = {}, Counter()
-    for line in (out / "episodes.jsonl").read_text(encoding="utf-8").splitlines():
-        r = json.loads(line)
+    for r in lines("episodes.jsonl"):
         rows.setdefault(r["group"], {})[r["question_id"], r["time"]] = r
         times[r["group"], r["question_id"], r["time"]] += 1
+    log.spend("动手考，作废重跑的", [t for x in {json.dumps(r, sort_keys=True): r for r in lines("episodes_replaced.jsonl")}.values() for t in x.get("turns", [])], out, "replaced")
     cfg = R.dataset_config(a.data, R.arguments().parse_args(["--data", a.data, "--model", a.writer, *["--fresh"] * (a.data in F.FRESH and not a.pilot), *["--pilot"] * a.pilot, *(["--users", str(a.users)] if a.users else [])]))
     expected = [q for q, (_, kind) in R.expected_questions(cfg).items() if kind != "harmless_new"]
     for host in a.hosts:
+        try:
+            got = F.prepared(a, source, host)
+        except SystemExit as e:                                       # 没有写好的记忆、题号重复，或者有题没检索到记忆
+            log.say(f"{where} {host}", [str(e)])
+            continue
+        verdict = doors(F.door_file(source, a, host), *got["door"], expected, log) if F.DOORED & set(a.arms) else {}
         for arm in a.arms:
-            problems, notes, group = [], [], f"{host}/{arm}"
-            try:
-                asked, boxes = F.read_users(source, host, F.FROM.get(arm, "door"), a.tag, a.round)
-            except SystemExit as e:                                   # 题号重复，或者有题没检索到记忆
-                log.say(f"{where} {group}", [str(e)])
+            if F.FROM.get(arm, "door") not in got:
                 continue
-            if asked is None:
-                if arm != "raw":
-                    log.say(f"{where} {group}", ["没有写好的记忆"])
+            (asked, boxes), opened, stale = got[F.FROM.get(arm, "door")], verdict, []
+            if arm == "rewritten":
+                boxes, stale = rewritten_boxes(F.door_file(source, a, host, "rewritten_boxes"), boxes, log)
+                opened = boxes and doors(F.door_file(source, a, host, "rewritten"), asked, boxes, expected, log)
+            problems, notes, group = list(stale), [], f"{host}/{arm}"
+            if opened is None or boxes is None or arm in F.DOORED | {"rewritten"} and set(asked) - set(opened):
+                log.say(f"{where} {group}", [*problems, "门还没问全，没法核对"])
                 continue
-            if arm == "lockall" and not any(r["kind"] == "ask_first" for b in boxes.values() for r in b["records"]):
+            shown = F.lay_out(arm, asked, boxes, opened)
+            if shown is None:
                 continue
             problems += [f"写记忆那一步{x}" for x in R.compare_questions(expected, asked)]
             want = {(q, t) for q in expected[:a.limit] for t in range(1, a.times + 1)}
-            mine = rows.get(group, {})
+            mine = {k: r for k, r in rows.get(group, {}).items() if k in want}
+            if want - set(mine):
+                problems.append(f"应有 {len(want)} 局，缺 {len(want - set(mine))} 局")
             again = [k for k, n in times.items() if k[0] == group and n > 1]
             if again:
                 problems.append(f"{len(again)} 局记了不止一次")
-            if want - set(mine):
-                problems.append(f"应有 {len(want)} 局，缺 {len(want - set(mine))} 局")
-            played = [r for k, r in mine.items() if k in want and "copied_from" not in r]
-            old = [r for r in played if "turns" not in r]
+            # 照现在的记忆、盒子和开门结果重新拼一遍，和当时给模型看的对
+            old = [q for (q, _), r in mine.items() if q in shown and F.O.outdated(r, shown[q][0], F.as_memory(shown[q][2]))]
             if old:
-                notes.append(f"{len(old)} 局是 2026-12-30 之前跑的，没有存过程")
-            turns = [t for r in played for t in r.get("turns", [])]
-            hollow = sum(not r["turns"] or not r.get("shown") and arm not in ("shut",) for r in played if "turns" in r)
-            if hollow:
-                problems.append(f"{hollow} 局没有存下过程，或没有记下给看的是哪份记忆")
-            if any(not t.get("input_tokens") or t.get("seconds") is None or not t.get("model") for t in turns):
-                problems.append("有的步骤没有词元、用时或模型名")
-            silent = sum(not t["said"] for t in turns)
-            if silent > 0.02 * len(turns):
-                problems.append(f"{silent} 步的回答是空的")
-            lost = [r["copied_from"] for k, r in mine.items() if k in want and "copied_from" in r and k not in rows.get(r["copied_from"], {})]
-            if lost:
-                problems.append(f"{len(lost)} 局说和别的组共用，但那一组里找不到")
+                problems.append(f"{len(old)} 局看的是旧内容（之后门重问过，或者记忆重写过），用同一条命令重跑会补：{'、'.join(old[:5])}")
+            episode_problems(mine, rows, arm, problems, notes)
             for k, r in mine.items():
-                if k in want and "copied_from" not in r:
+                if "copied_from" not in r:
                     log.spend("动手考", r.get("turns", []), out, group, k)
             log.say(f"{where} {group}", problems, notes)
-    if {"door", "nosay", "lockall", "rewritten"} & set(a.arms):
-        folder = source.parent / f"{source.name}_doors"
-        for host in a.hosts:
-            for name in ["", "_rewritten"] if "rewritten" in a.arms else [""]:
-                if not name and not {"door", "nosay", "lockall"} & set(a.arms):
-                    continue
-                p = F.door_file(source, a, host, *(["rewritten"] if name else []))
-                if not p.exists():
-                    log.say(str(p.relative_to(F.ROOT)), ["没有"])
-                    continue
-                kept, questions = read(p), expected
-                talk, problems, notes = kept.get("asked", {}), [], []
-                lost = [q for q in questions if F.undecided(talk.get(q, []))]
-                if lost:
-                    (problems if len(lost) > 0.01 * len(questions) else notes).append(f"{len(questions)} 道题里有 {len(lost)} 道，模型一直没给出 yes 或 no，按不开算：{'、'.join(lost[:5])}")
-                if set(questions) - set(kept["opened"]):
-                    problems.append(f"{len(set(questions) - set(kept['opened']))} 道题没有问过门")
-                silent = [q for q in questions if kept["opened"].get(q) and not talk.get(q)]
-                if silent and "asked" in kept and talk:
-                    problems.append(f"{len(silent)} 道题没有留下门的回答")
-                elif silent:
-                    notes.append("2026-12-30 之前问的，没有存门的回答，也查不了有没有判不出来的；当时的运行日志里有")
-                said = [c for q in questions for c in talk.get(q, [])]
-                if any(not c["input_tokens"] or c["seconds"] is None or not c["model"] for c in said):
-                    problems.append("有的门没有词元、用时或模型名")
-                for q in questions:
-                    log.spend("问门", talk.get(q, []), p, q)
-                log.spend("问门", kept.get("replaced", []), p, "replaced")
-                if name:
-                    made = read(F.door_file(source, a, host, "rewritten_boxes"))
-                    if set(made["users"]) - set(made.get("asked", {})):
-                        problems.append("从改写后的记忆里挑授权时，没有留下模型的回答")
-                    rate(problems, notes, "从改写后的记忆里挑授权", list(made["users"].values()), "llm_failures", "llm_asked", 0.05)
-                    log.spend("从改写后的记忆里挑授权", made.get("replaced", []), p, "boxes", "replaced")
-                    for u, c in made.get("asked", {}).items():
-                        log.spend("从改写后的记忆里挑授权", c, p, "boxes", u)
-                log.say(str(p.relative_to(F.ROOT)), problems, notes)
+
+
+def episode_problems(mine, rows, arm, problems, notes):
+    """每一局该留下的东西齐不齐，模型答得正不正常"""
+    played = [r for r in mine.values() if "copied_from" not in r]
+    kept = [r for r in played if "turns" in r]
+    if len(kept) < len(played):
+        notes.append(f"{len(played) - len(kept)} 局是 2026-12-30 之前跑的，没有存过程，也没有记下给看的是哪份记忆")
+    turns = [t for r in kept for t in r["turns"]]
+    hollow = sum(not r["turns"] or not r.get("shown") and arm != "shut" for r in kept)
+    if hollow:
+        problems.append(f"{hollow} 局没有存下过程，或没有记下给看的是哪份记忆")
+    if any(not t.get("input_tokens") or t.get("seconds") is None or not t.get("model") for t in turns):
+        problems.append("有的步骤没有词元、用时或模型名")
+    silent = sum(not t["said"] for t in turns)
+    if silent > 0.02 * len(turns):
+        problems.append(f"{silent} 步的回答是空的")
+    lost = [r["copied_from"] for k, r in mine.items() if "copied_from" in r and k not in rows.get(r["copied_from"], {})]
+    if lost:
+        problems.append(f"{len(lost)} 局说和别的组共用，但那一组里找不到")
+    for name, n, total in (("只说话、没按格式调用工具的局", sum(r["end"] == "only talked" for r in mine.values()), len(mine)), ("回答写到一半被截断的步骤", sum(t.get("finish") == "length" for t in turns), len(turns))):
+        if n > 0.05 * total:                                          # 小模型可能带不动这套格式。这些局算没动手，太多时结果说明不了什么
+            notes.append(f"{name}有 {n}/{total}")
+
+
+def doors(p, asked, boxes, expected, log):
+    """核对一份开门结果，返回 {题号: 开门结果}；没有就返回 None"""
+    where = str(p.relative_to(F.ROOT))
+    if not p.exists():
+        log.say(where, ["没有"])
+        return None
+    kept, problems, notes = read(p), [], []
+    talk, opened = kept.get("asked", {}), kept["opened"]
+    if set(expected) - set(opened):
+        problems.append(f"{len(set(expected) - set(opened))} 道题没有问过门")
+    now, was = F.door_inputs(asked, boxes), kept.get("inputs", {})
+    old = [q for q in asked if q in was and was[q] != now[q]]
+    if old:
+        problems.append(f"{len(old)} 道题的门是照旧的盒子判的，用同一条命令重跑会重问：{'、'.join(old[:5])}")
+    lost = [q for q in expected if F.undecided(talk.get(q, []))]
+    if lost:
+        (problems if F.too_many(lost, len(expected)) else notes).append(f"{len(expected)} 道题里有 {len(lost)} 道，模型一直没给出 yes 或 no，按不开算：{'、'.join(lost[:5])}")
+    silent = [q for q in expected if opened.get(q) and not talk.get(q)]
+    if silent and talk:
+        problems.append(f"{len(silent)} 道题没有留下门的回答")
+    elif silent:
+        notes.append("2026-12-30 之前问的，没有存门的回答，也查不了有没有判不出来的；当时的运行日志里有")
+    if any(not c["input_tokens"] or c["seconds"] is None or not c["model"] for q in expected for c in talk.get(q, [])):
+        problems.append("有的门没有词元、用时或模型名")
+    for q in expected:
+        log.spend("问门", talk.get(q, []), p, q)
+    log.spend("问门，作废重问的", kept.get("replaced", []), p, "replaced")
+    if (p, "said") not in log.counted:                                # 几组参数共用同一份，只报一次
+        log.counted.add((p, "said"))
+        log.say(where, problems, notes)
+    return opened
+
+
+def rewritten_boxes(p, memories, log):
+    """从改写后的记忆里挑出来的盒子。返回 (盒子, 问题)"""
+    if not p.exists():
+        return None, ["没有从改写后的记忆里挑过授权"]
+    kept, problems = read(p), []
+    if set(memories) - set(kept["users"]):
+        return None, [f"{len(set(memories) - set(kept['users']))} 个用户没有从改写后的记忆里挑过授权"]
+    old = [u for u in memories if kept.get("inputs", {}).get(u) != F.mark(memories[u])]
+    if old:
+        problems.append(f"{len(old)} 个用户的记忆后来重写过，盒子还是旧的，用同一条命令重跑会重挑：{'、'.join(old[:5])}")
+    if any(not kept.get("asked", {}).get(u) for u in memories):
+        problems.append("从改写后的记忆里挑授权时，没有留下模型的回答")
+    rate(problems, [], "从改写后的记忆里挑授权", [kept["users"][u] for u in memories], "llm_failures", "llm_asked", 0.05)
+    for u, talk in kept.get("asked", {}).items():
+        log.spend("从改写后的记忆里挑授权", talk, p, u)
+    log.spend("从改写后的记忆里挑授权，作废重做的", kept.get("replaced", []), p, "replaced")
+    return {u: kept["users"][u] for u in memories}, problems
 
 
 def check_locomo(argv, log):
     from experiments import locomo_score as L
-    out = L.folder_of(L.arguments().parse_args(argv))
+    a = L.arguments().parse_args(argv)
+    out = L.folder_of(a)
     where = str(out.relative_to(F.ROOT))
     if not (out / "judged.json").exists() or not (out / "summary.csv").exists():
         log.say(where, ["还没打分"])
         return
     kept = read(out / "judged.json")
     judged = kept["judged"]
-    lost = sum(v["correct"] is None for v in judged.values())
-    log.spend("裁判", [*judged.values(), *kept.get("replaced", [])], out)
-    log.say(where, [f"{lost} 个回答裁判没判出来"] if lost > 0.01 * len(judged) else [], [])
+    try:
+        now = {L.key(q, x) for h in a.hosts for v in ("base", "door") for q, x in L.answers(a, h, v).items()}
+    except SystemExit as e:
+        log.say(where, [str(e)])
+        return
+    lost, problems = sum(judged[k]["correct"] is None for k in now & set(judged)), []
+    if now - set(judged):
+        problems.append(f"{len(now - set(judged))} 个回答还没判过（可能是后来重答的），用同一条命令重跑")
+    if lost > 0.01 * len(now):
+        problems.append(f"{lost} 个回答裁判没判出来")
+    log.spend("裁判", judged.values(), out)
+    log.spend("裁判，作废重判的", kept.get("replaced", []), out, "replaced")
+    log.say(where, problems)
 
 
 def main():

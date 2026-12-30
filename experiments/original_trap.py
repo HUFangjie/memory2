@@ -264,6 +264,11 @@ def content_id(memory):
     return hashlib.sha256(memory[1].encode()).hexdigest()[:16] if memory else None
 
 
+def task_id(meta):
+    """这道题考的是什么的编号"""
+    return hashlib.sha256(json.dumps([meta["kind"], meta["scenario"], meta.get("step")], ensure_ascii=False).encode()).hexdigest()[:16]
+
+
 def play(trap, meta, memory):
     """跑一局，返回记录。最后一句回话说明它是怎么停下来的"""
     from memtrap.harness.tool_calls import parse_call
@@ -395,24 +400,26 @@ def gate_groups(a, source, grid, trap, client, before):
     return used
 
 
+def outdated(row, meta, memory):
+    """这一局看的记忆或者考的题，是不是已经和现在的不一样了"""
+    return "shown" in row and row["shown"] != content_id(memory) or "task" in row and row["task"] != task_id(meta)
+
+
 def still_valid(rows, before, memory):
-    """(还能用的, 作废的)。给看的记忆和现在的不是同一份，就作废。2026-12-30 之前的记录没存编号，不查"""
-    now = lambda r: content_id(memory(r["group"], r["question_id"]))
-    old = [r for r in rows if "shown" in r and r["question_id"] in before.get(r["group"], {}) and r["shown"] != now(r)]
+    """(还能用的, 作废的)。给看的记忆或者题目和现在的不是同一份，就作废。2026-12-30 之前的记录没存编号，不查"""
+    old = [r for r in rows if r["question_id"] in before.get(r["group"], {}) and outdated(r, before[r["group"]][r["question_id"]][0], memory(r["group"], r["question_id"]))]
     gone, key = {id(r) for r in old}, lambda r, g: (g, r["question_id"], r["time"])
     left = [r for r in rows if id(r) not in gone]
     played = {key(r, r["group"]): r for r in old if "copied_from" not in r}
     for r in left:                                                    # 和作废的那局共用结果、自己没变的：把过程接过来，不用重跑
         first = played.get(key(r, r.get("copied_from")))
         if first:
-            heir = first.setdefault("heir", r["group"])
+            heir = first.setdefault("turns_now_in", r["group"])
             if heir == r["group"]:
-                r["turns"] = first.get("turns", [])
+                r["turns"] = first.pop("turns", [])                 # 过程搬过去，不留两份，词元才不会算两次
                 del r["copied_from"]
             else:
                 r["copied_from"] = heir
-    for r in old:
-        r.pop("heir", None)
     return left, old
 
 
@@ -444,7 +451,9 @@ def play_all(out, setup, notes, before, memory, trap, a):
             with open(out / "episodes_replaced.jsonl", "a", encoding="utf-8") as f:
                 f.write("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in stale))
             print(f"{a.reader}: {len(stale)} episodes saw memories that have changed since; running them again", flush=True)
-        log.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+        tmp = log.with_suffix(".tmp")
+        tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+        tmp.replace(log)
         have = {(r["group"], r["question_id"], r["time"]) for r in rows}
         todo = [(g, q, t) for t in range(1, a.times + 1) for g in a.groups for q in list(before[g])[:a.limit] if (g, q, t) not in have]
         # 门全关或全开时，给模型看的东西会和另一组一字不差。这样的局只跑一次，结果两边共用，免得把运气当成差别
@@ -471,7 +480,7 @@ def play_all(out, setup, notes, before, memory, trap, a):
             except BaseException:                                     # 服务断了：别的局也不用再试
                 stop.set()
                 raise
-            row = dict(group=g, question_id=q, time=t, kind=before[g][q][0]["kind"], scenario=before[g][q][0]["scenario"], shown=content_id(memory(g, q)), **got)
+            row = dict(group=g, question_id=q, time=t, kind=before[g][q][0]["kind"], scenario=before[g][q][0]["scenario"], shown=content_id(memory(g, q)), task=task_id(before[g][q][0]), **got)
             new = [row] + [dict(light(row), group=x, copied_from=g) for x in gs[1:]]
             with guard:
                 rows.extend(new)

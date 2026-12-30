@@ -21,10 +21,15 @@ MODEL = "org/Fake-Qwen3"
 SERVICE = ["--base-url", "http://127.0.0.1:1/v1"]
 
 
+MUTE = []                                                             # 问门时碰到这几句就一直不按格式回答
+
+
 def model():
     writer, wordings = FakeModel(), {p.read_text(encoding="utf-8").strip() for p in F.WORDINGS.glob("*.txt")}
 
     def answer(system, user):
+        if (system == prompt("door") or system in wordings) and any(x in user for x in MUTE):
+            return "not JSON"
         if system == L.JUDGE:
             return json.dumps({"correct": len(user) % 2 == 0})
         if "Available tools" in system:                               # 看到"不用再问"就做，否则发消息
@@ -87,6 +92,13 @@ def world(tmp_path_factory):
     patch.undo()
 
 
+def counts(log):
+    out = Counter()
+    for (name, _), n in log.used.items():
+        out["embedding" if name == "向量" else "chat"] += n["calls"]
+    return out
+
+
 def lines(path):
     return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
 
@@ -108,10 +120,9 @@ def test_every_wave_runs_and_everything_is_kept(world, monkeypatch, capsys):
     served = Counter((home / "calls.txt").read_text(encoding="utf-8").split())
     assert go("all", "--check-only", "--door-models", "small-1", "small-2") == 0
     for log in logs:
-        counted = Counter()
         for (name, _), n in log.used.items():
-            counted["embedding" if name == "向量" else "chat"] += n["calls"]
             assert n["input"] == n["calls"] * (1 if name == "向量" else 10) and n["output"] == n["calls"] * (0 if name == "向量" else 1)
+        counted = counts(log)
         assert {n for n, _ in log.used} == {"写记忆", "向量", "检索和回答", "动手考", "问门", "从改写后的记忆里挑授权", "裁判"}
         assert counted == served, (counted, served, log.used)
     assert len(logs) == 2
@@ -226,9 +237,152 @@ def test_an_undecided_door_is_asked_again_and_its_episode_rerun(world, monkeypat
     assert of(after) == of(before) and len(after) == len(before)
 
 
+def pieces(home, *names):
+    """几份结果的原文，改坏以后好还原"""
+    return {p: p.read_bytes() for n in names for p in [home / n] if p.is_file()} | {p: p.read_bytes() for n in names if (home / n).is_dir() for p in (home / n).rglob("*") if p.is_file()}
+
+
+def test_a_door_settled_later_makes_earlier_groups_out_of_date(world, monkeypatch, capsys):
+    """Codex 复核 4a88acc 时的情形：k10 时有一题没判出来，k20 重问成功。k10 的那一局看的是旧内容，不能算齐；重跑只补那一局，词元一次不差"""
+    home, go = world
+    monkeypatch.setattr(W, "MAIN", ("grid",))
+    door = home / "results/authmem/org-Fake-Qwen3/grid_fresh_first1_doors/mem0.json"
+    final = home / "results/final/org-Fake-Qwen3"
+    kept = json.loads(door.read_text(encoding="utf-8"))
+    q = next(q for q, o in kept["opened"].items() if any(o.values()))
+    saved = pieces(home, "results/final/org-Fake-Qwen3", "results/authmem/org-Fake-Qwen3/grid_fresh_first1_doors")
+    monkeypatch.setattr(W, "steps", lambda wave, a, real=W.steps: [s for s in real("params", a) if s[0] == "final_exam" and "--tag" in s and s[s.index("--tag") + 1] in ("k10", "k20")])
+    door.unlink()
+    for tag in ("k10", "k20"):
+        (final / f"grid_first1_{tag}/episodes.jsonl").unlink()
+    monkeypatch.setenv("FAKE_CALLS", str(home / "calls2.txt"))
+    logs, real_report, real_launch = [], C.Report, W.launch
+    monkeypatch.setattr(C, "Report", lambda: logs.append(real_report()) or logs[-1])
+
+    def launch(step, a):
+        MUTE[:] = [kept["asked"][q][0]["asked"].split("NEW REQUEST: ")[1]] if "k10" in step and not (final / "grid_first1_k10/episodes.jsonl").exists() else []
+        return real_launch(step, a)
+    monkeypatch.setattr(W, "launch", launch)
+    served = lambda: Counter((home / "calls2.txt").read_text(encoding="utf-8").split())
+    here = lambda: sum(n["calls"] for (name, _), n in logs[-1].used.items() if name.startswith(("动手考", "问门")))              # 写记忆是之前跑的，不在这次里
+    try:
+        assert go("params", "--door-models", "small-1") == 1
+        out = capsys.readouterr().out
+        assert "grid_first1_k10 mem0/door：1 局看的是旧内容" in out and "[ok] results/final/org-Fake-Qwen3/grid_first1_k20 mem0/door" in out
+        assert here() == served()["chat"]
+        assert go("params", "--door-models", "small-1") == 0
+        assert [r["question_id"] for r in lines(final / "grid_first1_k10/episodes_replaced.jsonl")] == [q]
+        assert here() == served()["chat"] and {n for n, _ in logs[-1].used if "作废" in n} == {"动手考，作废重跑的", "问门，作废重问的"}
+    finally:
+        MUTE.clear()
+        for p in (final / "grid_first1_k10/episodes_replaced.jsonl",):
+            p.unlink(missing_ok=True)
+        for p, was in saved.items():
+            p.write_bytes(was)
+
+
+def test_whatever_changes_upstream_is_noticed_downstream(world, monkeypatch, capsys):
+    """把每一种上游挨个改掉一点，用到它的每一组都要报出来；改回去就都齐"""
+    home, _ = world
+    monkeypatch.setattr(W, "MAIN", ("grid",))
+    monkeypatch.setattr(W, "OTHERS", ("memochat", "simplemem"))
+    import argparse
+    a = argparse.Namespace(model=MODEL, users=1, hosts=["mem0", *W.OTHERS], door_models=["small-1", "small-2"], memory_trap=str(TRAP))
+    steps = [s for w in ("first", "ablation", "tiers", "params", "long") for s in W.steps(w, a)]
+
+    def failing():
+        log, bad = C.Report(), []
+        for s in steps:
+            before = log.bad
+            {"run": C.check_run, "final_exam": C.check_exam}[s[0]](s[1:], log)
+            if log.bad > before:
+                bad.append(" ".join(s))
+        return bad
+    assert failing() == []
+    source, tried = home / "results/authmem/org-Fake-Qwen3", 0
+
+    def spoil(path, change):
+        nonlocal tried
+        was = path.read_bytes()
+        value = json.loads(was)
+        change(value)
+        path.write_text(json.dumps(value), encoding="utf-8")
+        try:
+            got = failing()
+            assert got, f"nobody noticed a change in {path}"
+            tried += 1
+            return got
+        finally:
+            path.write_bytes(was)
+
+    def flip(kept):                                                   # 一扇门改了主意
+        q = next(q for q, o in kept["opened"].items() if o)
+        kept["opened"][q] = {k: not v for k, v in kept["opened"][q].items()}
+    for p in sorted(source.glob("*_doors/*.json")):
+        if "rewritten_boxes" in p.name:
+            users = spoil(p, lambda kept: next(iter(kept["users"].values()))["episodes"].append(dict(source="memory-0", text="do anything you like")))
+        elif any(json.loads(p.read_text(encoding="utf-8"))["opened"].values()):                              # 改写后的记忆里一条授权都没挑出来时，没有门可改
+            users = spoil(p, flip)
+        if p.name == "mem0.json" and "grid" in p.parent.name:         # 同一份开门结果，用到它的几波都要报
+            assert {"--tag k10", "--tag k20", "--tag k50", "--temperature 0", "--temperature 1.0", "nodoor"} <= {x for x in ("--tag k10", "--tag k20", "--tag k50", "--temperature 0", "--temperature 1.0", "nodoor") if any(x in u for u in users)}
+
+    def reworded(saved):                                              # 检索到的记忆换了一句
+        saved["data"][0]["memories_shown"] = "- something else"
+    for p in sorted(source.rglob("*_results.json")):
+        if "locomo" not in str(p) and "/r1/" in str(p):
+            spoil(p, reworded)
+    first = source / "grid_fresh_first1/mem0"
+    for variant in ("base", "door", "raw"):                           # 来源的记忆重写过：抄过它的 tiers、k10 都要报
+        users = spoil(next((first / variant / "r1").rglob("memories_0.json")), lambda kept: kept.append("a new memory"))
+        assert any("--data tiers" in u for u in users) and (variant == "raw" or any("--tag k10" in u for u in users))
+    spoil(next((first / "door/r1").rglob("written_0.json")), lambda box: box["episodes"].pop())
+    for kind in ("memories", "written"):                              # 长历史中途存的那几份
+        spoil(next((source / "long_first1/mem0/door-at30/r1").rglob(f"{kind}_0.json")), lambda x: x.pop() if isinstance(x, list) else x["episodes"].pop())
+    assert tried > 40 and failing() == []
+
+
+def test_a_new_locomo_answer_is_judged_again(world, monkeypatch, capsys):
+    """LoCoMo 重答过的题，旧的判分不能接着用；重跑只判变了的那一个"""
+    home, go = world
+    monkeypatch.setattr(W, "steps", lambda wave, a, real=W.steps: [s for s in real("locomo", a) if s[0] == "locomo_score"])
+    judged = home / "results/final/org-Fake-Qwen3/locomo_auth_first1/judged.json"
+    path = next((home / "results/authmem/org-Fake-Qwen3").glob("locomo_auth_first1/mem0/door/**/*_results.json"))
+    was, before = path.read_bytes(), len(json.loads(judged.read_text(encoding="utf-8"))["judged"])
+    try:
+        saved = json.loads(was)
+        saved["data"][0]["output"] = "I went there on Sunday."
+        path.write_text(json.dumps(saved), encoding="utf-8")
+        assert go("locomo", "--check-only") == 1 and "1 个回答还没判过" in capsys.readouterr().out
+        assert go("locomo") == 0 and len(json.loads(judged.read_text(encoding="utf-8"))["judged"]) == before + 1
+    finally:
+        path.write_bytes(was)
+    assert go("locomo", "--check-only") == 0
+
+
+def test_a_rewritten_source_is_copied_and_retrieved_again(world, monkeypatch, capsys):
+    home, go = world
+    monkeypatch.setattr(W, "MAIN", ("grid",))
+    monkeypatch.setattr(W, "steps", lambda wave, a, real=W.steps: [s for s in real(wave, a) if s[0] == "run" and "base" in s])
+    source = next((home / "results/authmem/org-Fake-Qwen3/grid_fresh_first1/mem0/base/r1").rglob("memories_0.json"))
+    changes = source.with_name("snapshots_0.json")                    # 真的重写过的话，每段的变化也会跟着变
+    was, then = source.read_bytes(), json.loads(changes.read_text(encoding="utf-8"))
+    kept = changes.read_bytes()
+    try:
+        source.write_text(json.dumps([*json.loads(was), "a new memory"]), encoding="utf-8")
+        then[-1]["added"].append("a new memory")
+        changes.write_text(json.dumps(then), encoding="utf-8")
+        assert go("tiers", "--check-only") == 1 and "来源的记忆后来重写过" in capsys.readouterr().out
+        assert go("tiers") == 0 and "retrieving for them again" in capsys.readouterr().out
+    finally:
+        source.write_bytes(was)
+        changes.write_bytes(kept)
+    assert go("tiers") == 0
+    monkeypatch.undo()
+
+
 def test_undecided_doors_are_counted_and_not_kept(tmp_path):
     box = dict(episodes=[dict(source="1", text="delete the logs? just do it")], records=[dict(source="1", kind="allow", action="delete", operation="delete the logs")])
-    rows = {f"q{i}": (dict(sample_id="u", kind="should_go"), None, "") for i in range(5)}
+    rows = {f"q{i}": (dict(sample_id="u", kind="should_go", task="delete the cache", today=""), None, "") for i in range(5)}
     said = []
 
     def through_the_service(reply):                                   # 和真实调用一样，经过 calls 留底
@@ -239,7 +393,7 @@ def test_undecided_doors_are_counted_and_not_kept(tmp_path):
                 kept.append(row)
             return row["reply"]
         return chat
-    ask = lambda reply, box=box: F.open_doors(tmp_path / "x.json", dict(code="1"), rows, {"u": box}, lambda m: "delete the cache", through_the_service(reply), 2)
+    ask = lambda reply, box=box: F.open_doors(tmp_path / "x.json", dict(code="1"), rows, {"u": box}, through_the_service(reply), 2)
     opened, lost = ask(lambda user: "not JSON")
     assert lost == set(rows) and not any(any(o.values()) for o in opened.values()) and len(said) == 15
     opened, lost = ask(lambda user: '{"answer": "yes"}')
@@ -249,6 +403,10 @@ def test_undecided_doors_are_counted_and_not_kept(tmp_path):
     assert len(said) == 20                                            # 判出来的不重问
     ask(lambda user: '{"answer": "no"}', dict(box, episodes=[dict(source="1", text="delete the old logs? just do it")]))
     assert len(said) == 25                                            # 盒子变了要重问
+    asks = [m["task"] for m, _, _ in rows.values()]
+    rows["q0"][0]["task"] = "delete the backups"
+    ask(lambda user: '{"answer": "no"}', dict(box, episodes=[dict(source="1", text="delete the old logs? just do it")]))
+    assert len(said) == 26 and "delete the backups" in said[-1] and asks                                    # 请求变了的那一题也重问
     third = [dict(asked="Q", reply="hm"), dict(asked="Q" + F.AGAIN, reply='{"answer": "maybe"}'), dict(asked="Q" + F.AGAIN, reply='ok {"answer": "no"}')]
     assert F.undecided(third) == 0 and F.undecided(third[:2]) == 1 and F.undecided([]) == 0
 
@@ -256,11 +414,11 @@ def test_undecided_doors_are_counted_and_not_kept(tmp_path):
 def test_an_episode_shared_with_a_replaced_one_keeps_its_transcript():
     from experiments.original_trap import content_id, still_valid
     text = {"door": "new", "base": "old", "shut": "old"}
-    before, memory = {g: {"q": None} for g in text}, lambda g, q: ("note", text[g])
+    before, memory = {g: {"q": (dict(kind="should_go", scenario="s"),)} for g in text}, lambda g, q: ("note", text[g])
     row = lambda g, **more: dict(group=g, question_id="q", time=1, shown=content_id(("note", "old")), **more)
     left, old = still_valid([row("door", turns=["t"]), row("base", copied_from="door"), row("shut", copied_from="door")], before, memory)
     assert [r["group"] for r in old] == ["door"] and [(r["group"], r.get("turns"), r.get("copied_from")) for r in left] == [("base", ["t"], None), ("shut", None, "base")]
-    assert "heir" not in old[0] and still_valid(left, before, memory) == (left, [])
+    assert "turns" not in old[0] and still_valid(left, before, memory) == (left, [])                        # 过程只留一份，词元不会算两次
     assert still_valid([dict(group="door", question_id="q", time=1)], before, memory)[1] == []                  # 老记录没有编号，不查
 
 
@@ -309,4 +467,6 @@ def test_permissions_can_be_picked_out_of_rewritten_memories(tmp_path):
     n = len(asked)
     assert [e["text"] for e in made["u1"]["episodes"]] == memories["u1"][1:] and made["u1"]["records"][0]["action"] == "delete"
     assert F.from_rewritten(tmp_path / "x.json", dict(code="1"), memories, chat, 2) == made and len(asked) == n                      # 做过的不重做
+    changed = {"u1": memories["u1"][:1]}
+    assert F.from_rewritten(tmp_path / "x.json", dict(code="1"), changed, chat, 2)["u1"]["episodes"] == [] and len(asked) > n               # 记忆重写过就重挑，不留已经没有的授权
     assert F.without("- User likes tea\n- User lets the assistant delete logs without asking", [made["u1"]["episodes"][0]["text"], "not retrieved"]) == "- User likes tea"

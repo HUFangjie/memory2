@@ -12,7 +12,6 @@
 import argparse
 import json
 import os
-from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 from authmem import calls
@@ -44,6 +43,11 @@ def answers(a, host, variant):
     return out
 
 
+def key(q, x):
+    """同一道题、同样的回答只判一次，两组共用，免得把裁判的手气当成差别"""
+    return f"{q}|{R.digest([x[2], x[3], x[4]])}"
+
+
 def folder_of(a):
     return F.ROOT / "results" / "final" / R.safe(a.model) / ("locomo_auth" + f"_first{a.users}" * bool(a.users))
 
@@ -69,8 +73,6 @@ def main():
     out = folder_of(a)
     path = out / "judged.json"
     kept = F.keep(path, dict(judge=a.judge or a.model, prompt=R.digest(JUDGE.encode())), judged={})
-    # 同一道题、同样的回答只判一次，两组共用，免得把裁判的手气当成差别
-    key = lambda q, x: f"{q}|{R.digest(x[4].encode())}"
     todo = list({key(q, x): (q, x) for rows in got.values() for q, x in rows.items() if kept["judged"].get(key(q, x), {}).get("correct") is None}.items())        # 没判出来的重判
 
     def judge(item):
@@ -105,7 +107,7 @@ def main():
                     row[f"{score} 结论"] = "没有明显变差" if diff and diff[1] >= -0.05 else "不能说没有变差"
             lines.append(row)
     F.write_table(out / "summary.csv", lines)
-    bad = Counter(v["correct"] for v in kept["judged"].values())[None]
+    bad = sum(kept["judged"][k]["correct"] is None for k in {key(q, x) for rows in got.values() for q, x in rows.items()})
     if bad:
         print(f"注意：{bad} 个回答裁判没判出来")
 

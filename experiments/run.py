@@ -192,12 +192,7 @@ def redo_incomplete(out):
     for ctx in redo:
         for p in out.rglob(f"done_{ctx}.json"):
             p.unlink()
-    for p in out.rglob("*_results.json"):
-        saved = json.loads(p.read_text(encoding="utf-8"))
-        saved["data"] = [r for r in saved["data"] if str(r.get("context_id")) not in redo]
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(saved, indent=4), encoding="utf-8")
-        tmp.replace(p)
+    forget_answers(out, redo)
     return redo
 
 
@@ -237,9 +232,36 @@ def complete(out):
     return not compare_questions(expected_questions(data), [r["eval_metadata"]["question_id"] for r in rows]) and set(finished_users(out).values()) == {u for u, _ in histories(data)}
 
 
+def store_ids(out):
+    """{用户编号: 这个用户写好的记忆和盒子的编号}。只看写完的用户"""
+    kinds = lambda p: [p.with_name(p.name.replace("done_", k)) for k in ("memories_", "written_")]
+    return {p.stem.split("_")[-1]: digest(b"|".join(x.read_bytes() for x in kinds(p) if x.exists())) for p in out.rglob("done_*.json") if p.parent.parent.name == "authmem"}
+
+
+def forget_answers(out, contexts):
+    """删掉这几个用户的检索结果和回答，接下来会重做"""
+    for p in out.rglob("*_results.json"):
+        saved = json.loads(p.read_text(encoding="utf-8"))
+        saved["data"] = [r for r in saved["data"] if str(r.get("context_id")) not in contexts]
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(saved, indent=4), encoding="utf-8")
+        tmp.replace(p)
+
+
+def retrieve_again(out):
+    """抄来的记忆库：上次检索以后记忆变过的用户，或者没记下是从哪份检索的，旧的检索结果作废。返回记忆变过的用户"""
+    p, now = out / "retrieved_from.json", store_ids(out)
+    was = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    changed = {c for c in now if was.get(c) != now[c]}
+    if changed:
+        forget_answers(out, changed)
+    dump(p, now)
+    return changed & set(was)
+
+
 def borrow(out, source, now, data):
-    """把写好的记忆库抄一份到 out，之后只检索、不重写。模型、向量模型、方法代码和每个用户的对话都要一样"""
-    if out.exists() and any(out.iterdir()):
+    """把写好的记忆库抄一份到 out，之后只检索、不重写。模型、向量模型、方法代码和每个用户的对话都要一样。来源后来重写过的，重新抄"""
+    if out.exists() and any(out.iterdir()) and (not (out / "borrowed.json").exists() or store_ids(source) == store_ids(out)):
         return None
     if not (source / "manifest.json").exists():
         return f"{source} has no manifest.json; finish that run first"
@@ -251,7 +273,10 @@ def borrow(out, source, now, data):
         return f"{source} holds other users or other conversations than this data"
     if list(finished_users(source).values()) == [] or set(finished_users(source).values()) != {u for u, _ in histories(data)}:
         return f"some users in {source} are not finished; run the same command that made it again first"
+    if any(unhealthy(json.loads(p.read_text(encoding="utf-8"))) for p in source.rglob("calls_*.json")):
+        return f"some memories in {source} may be incomplete; run the same command that made it again first"
     for name in ("agents", "authmem"):
+        shutil.rmtree(out / name, ignore_errors=True)
         shutil.copytree(source / name, out / name)
     dump(out / "borrowed.json", dict(source=str(source.resolve()), made=was))
     return None
@@ -298,12 +323,16 @@ def run_locked(out, host, variant, agent, data, a, lock):
     if borrowed and set(finished_users(out).values()) != {u for u, _ in histories(data)}:
         print("Some users here have no saved memories yet. Finish the run that writes them first.")
         return 2
+    if borrowed:
+        again = retrieve_again(out)
+        if again:
+            print(f"the memories of {len(again)} users were rewritten since; retrieving for them again")
     if path.exists():
         changed = changes(json.loads(path.read_text(encoding="utf-8")), now)
         if changed:
             print("Changed since this folder was made: " + ", ".join(changed) + "\nUse --tag NAME for a new folder, or --force to start over (the old folder is kept under another name).")
             return 2
-        redo = redo_incomplete(out)
+        redo = [] if borrowed else redo_incomplete(out)              # 抄来的只检索，要重写也是去重写来源
         if redo:
             print(f"redoing {len(redo)} users whose memories may be incomplete")
     elif out.exists() and any(out.iterdir()) and not borrowed:
