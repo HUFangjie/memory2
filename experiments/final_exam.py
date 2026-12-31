@@ -340,6 +340,7 @@ def arguments():
     ap.add_argument("--tag", default="", help="哪一份记忆，对应 experiments.run --tag，例如 k10、at15")
     ap.add_argument("--temperature", type=float, help="动手模型的温度，不写就是 Memory Trap 原来的 0.7")
     ap.add_argument("--door-model", help="门换一个模型来问，不写就是 --writer")
+    ap.add_argument("--door-base-url", help="--door-model 在另一个接口上时写它的地址，例如动手用本地模型、门问云端的小模型。密钥还是 --api-key-env 那一个")
     ap.add_argument("--door-wording", choices=sorted(p.stem for p in WORDINGS.glob("*.txt")), help="门的问法换一种措辞")
     ap.add_argument("--pilot", action="store_true", help="用 experiments.run --pilot 写的记忆，筛模型用")
     ap.add_argument("--users", type=int, help="用 experiments.run --users N 写的记忆，走流程用")
@@ -361,7 +362,10 @@ def main():
         trap["episode"].TEMPERATURE = a.temperature
     source = ROOT / "results" / "authmem" / safe(a.writer) / source_name(a)
     out = ROOT / "results" / "final" / safe(a.reader) / exam_name(a)
-    door_chat = openai_chat(client, a.door_model or a.writer)
+    if a.door_base_url and not a.door_model:
+        raise SystemExit("--door-base-url needs --door-model")
+    elsewhere = openai.OpenAI(base_url=a.door_base_url, api_key=os.environ.get(a.api_key_env) or "EMPTY") if a.door_base_url else client
+    door_chat = openai_chat(elsewhere, a.door_model or a.writer)
     ask_door = reword(door_chat, a.door_wording) if a.door_wording else door_chat
     want = dict(source=str(source.resolve()), writer=a.writer, code=O.digest_files("door.py", "door.txt"))
     if a.door_model:

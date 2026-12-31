@@ -1,5 +1,5 @@
 """
-所有方法的模型请求都要经过 openai 客户端。在这一层统一做四件事，对原方法和加了我们的一视同仁：
+所有方法的模型请求都要经过 openai 客户端。在这一层统一做五件事，对原方法和加了我们的一视同仁：
 
 1. 把请求改成服务能接受的样子
    - Qwen3、Qwen4、DeepSeek、GLM、Kimi 等默认会先思考。有的方法关了，有的没关，写记忆时只给几百字，会被思考占满。这里统一关掉。
@@ -7,10 +7,13 @@
    - 有的方法会额外要求向量维度，vLLM 对大多数模型会直接拒绝。这里去掉，用模型本来的维度。
    - 千问云端的向量接口一次只收 10 条或 20 条，多了就报错。这里每 10 条发一次，再按原来的顺序拼回去。
 2. 服务忙或断线时等一会儿再试。一直不行就停掉整个程序，不能让方法自己吞掉错误、带着残缺的记忆往下跑。
+   每次请求最多等多久也在这里定。原来各方法从 30 秒到 10 分钟不等，还会自己再重试两次，断了的连接能让一步卡上两小时。
 3. 统一联网方式。各方法原来有的听代理设置、有的不听，LightMem 还关掉了证书检查。这里改成：访问外网时都听 HTTPS_PROXY，
    访问本机和内网时都不走代理，证书一律检查。
 4. 记下每次调用的次数、异常、空回答、长度和用时，供汇总时判断记忆写得完不完整。
    写记忆时另外逐次留底：问了什么、答了什么、用了多久、接口说自己是哪个模型。用时不算排队重试。
+5. 原方法写记忆时，每次回答的长度上限统一放到 8192 个词元。框架里有的方法只给 384 或 512，总结写到一半被截断，
+   那次内容就丢了或者退回去存原文，测到的就不是这个方法本来的样子。只管写记忆，回答问题和我们自己的提问不动。
 """
 import contextlib
 import gzip
@@ -23,6 +26,8 @@ import threading
 import time
 
 WAITS = (2, 5, 15, 30, 60)                                         # 秒
+PATIENCE = {False: 300, True: 900}                                 # 秒。每次请求最多等多久：外网，本机（自己的显卡要排队）
+WRITE_ROOM = 8192
 EMBED_BATCH = 10
 
 FIELDS = ("calls", "errors", "empty", "cut_off", "bad_json", "lost", "input_tokens", "output_tokens", "seconds")
@@ -35,6 +40,7 @@ class CallLog:
     def __init__(self):
         self.lock, self.phase, self.data = threading.Lock(), "write", {}
         self.trace, self.session = None, None
+        self.roomy = False                                         # 正在替某个记忆方法写记忆，见 WRITE_ROOM
 
     def open_trace(self, path):
         """从现在起逐次留底，写进 path（一行一次调用）"""
@@ -162,6 +168,8 @@ def _fit_chat(kwargs):
         want = json.dumps((shape.get("json_schema") or {}).get("schema"), ensure_ascii=False)
         kwargs["response_format"] = {"type": "json_object"}
         kwargs["messages"] = [*kwargs["messages"], {"role": "user", "content": f"Return JSON only, matching this JSON schema exactly: {want}"}]
+    if LOG.roomy and LOG.phase == "write":
+        kwargs["max_tokens"] = WRITE_ROOM
     return kwargs
 
 
@@ -196,12 +204,13 @@ def is_local(host):
 
 
 def _fit_network(client):
-    """把这个 openai 客户端的联网部分换成我们统一的那个。超时和重试次数是 openai 客户端自己管的，不受影响"""
+    """把这个 openai 客户端的联网部分换成我们统一的那个，关掉它自己的重试。返回每次最多等多久"""
     import openai
     local = is_local(client.base_url.host)
     if local not in NET or NET[local].is_closed:
         NET[local] = openai.DefaultHttpxClient(trust_env=not local)
-    client._client = NET[local]
+    client._client, client.max_retries = NET[local], 0
+    return PATIENCE[local]
 
 
 def _in_batches(send):
@@ -231,12 +240,12 @@ def _wrap(cls, kind, fit, note, around=lambda send: send):
         import openai
         busy = (openai.APIConnectionError, openai.RateLimitError, openai.InternalServerError)       # 超时也算连接错误
         first, kwargs = kwargs, fit(dict(kwargs))
-        _fit_network(self._client)
+        patience = _fit_network(self._client)
         waits = [*WAITS, None]
         while True:
             start = time.time()
             try:
-                response = inner(self, *args, **kwargs)
+                response = inner(self, *args, **{**kwargs, "timeout": patience})
                 seconds = round(time.time() - start, 3)
                 break
             except openai.BadRequestError as e:

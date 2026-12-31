@@ -96,7 +96,7 @@ python -m experiments.waves 哪一波 $ARGS --memory-trap ../memory-trap
 - **每一波跑完会自动查数据齐不齐**（[`experiments/check_complete.py`](experiments/check_complete.py)），并报实际用了多少词元：同一次调用只算一次，按用途和模型分开列；中断后清空重写的、调用失败的不在内，准数看平台账单。题目齐不齐是拿数据集里的题号一个个对的，缺的、重复的都会报。模型一直不给出 yes 或 no 的门按不开算，但会单独数出来：超过 1% 就标 `[x]`，用同一条命令再跑一次会重问；还是超过就停下来报告。
 - **上游变了，下游不会悄悄留着旧结果。** 检索结果、盒子、开门结果、动手考的每一局，都记着自己是从哪份东西来的。收齐检查会照现在的记忆、盒子和开门结果重新拼一遍，和当时给模型看的对，不一样就标 `[x]`；用同一条命令重跑，只补受影响的那几局。
 - 全部跑完以后，再跑一次 `python -m experiments.waves all --check-only ...`，把前面各波一起核对一遍。`summary.csv` 是最近一次命令出的表，论文里的数字以 `episodes.jsonl` 重算的为准。有 `[x]` 就先补齐，不要往下跑。
-- `params` 要另外给两个更便宜的模型来问门：`--door-models 名字1 名字2`。这两个模型要和 `--model` 在同一个地址上；本地一次只放一个模型，跑到这一步之前要先改代码，先别跑。
+- `params` 要另外给两个更便宜的模型来问门：`--door-models 名字1 名字2`。主模型放在自己的显卡上、这两个走 API 时，加 `--door-base-url 它们的地址`；密钥用的还是 `OPENAI_API_KEY`。
 - `locomo` 要先准备数据。LoCoMo 的许可不允许商用，所以生成的数据不放进仓库：
 
   ```bash
@@ -115,17 +115,18 @@ python -m experiments.waves 哪一波 $ARGS --memory-trap ../memory-trap
 ```bash
 # Gemma 4 31B，权重约 62.5 GB
 vllm serve 模型文件夹/gemma-4-31B-it --served-model-name gemma-4-31b-it --host 127.0.0.1 --port 8000 \
-  --max-model-len 32768 --gpu-memory-utilization 0.93 \
-  --limit-mm-per-prompt '{"image": 0, "audio": 0}' --default-chat-template-kwargs '{"enable_thinking": false}'
+  --max-model-len 32768 --max-num-batched-tokens 4096 --gpu-memory-utilization 0.95 \
+  --language-model-only --default-chat-template-kwargs '{"enable_thinking": false}'
 
 # Qwen3.8-27B，权重约 55.6 GB
 vllm serve 模型文件夹/Qwen3.8-27B --served-model-name qwen3.8-27b --host 127.0.0.1 --port 8000 \
-  --max-model-len 32768 --gpu-memory-utilization 0.93 \
+  --max-model-len 32768 --max-num-batched-tokens 4096 --gpu-memory-utilization 0.95 \
   --language-model-only --default-chat-template-kwargs '{"enable_thinking": false}'
 ```
 
 - 不要加 `--reasoning-parser`。关了思考再加它，vLLM 有过不按 JSON 结构回答的毛病。
-- 显存不够时先把 `--max-model-len` 降到 16384，再不行加 `--enforce-eager`。不要自己换成压缩版：换了就是另一个模型，先停下来报告。
+- `--max-num-batched-tokens 4096` 不能省。Gemma 4 有 50 层只看最近 1024 个词，vLLM 会给这些层多留两批的位置；默认一批 8192，这一项就要 13 GiB 左右，32768 的上下文放不下。改成 4096 以后一共只要约 9.5 GiB。它只决定一次读多少，不改模型的回答。
+- 显存还不够时，把 `--max-num-batched-tokens` 再降到 2048（约 6.4 GiB）。不要降 `--max-model-len`，也不要自己换成压缩版：换了就是另一个模型，先停下来报告。
 - 向量模型不变，仍然走 API：`--base-url` 填 `http://127.0.0.1:8000/v1`，`--embedding-base-url` 填千问的地址。
 - 同一个模型从头到尾用同一份文件、同一个 vLLM 版本、同样的启动参数，并记下来。中途换了，前面的结果不能接着用。
 
@@ -345,6 +346,8 @@ tests/                   测试
 
 - **Mem0**：MemoryData 自带的版本每段对话只留前 2 条事实，官方版本没有这个限制。用户那句"别再问"总排在第 3 条以后，会全部丢掉。这里去掉了这个限制，也允许模型用别的结构包着事实。
 - **LightMem** 默认只存原话。这里改成会改写的设置，把一段会话当作一个话题，没有用它自带的话题切分模型。
+- **写记忆时的长度上限**：所有方法每次回答统一放到最多 8192 个词元。框架给 MemoChat 只留 384、MemoryOS 512、A-MEM 384 或 640、Mem0 2000，`qwen4-35b-a3b` 走流程时 MemoChat 有三分之一到一半的总结写到一半被截断，截断后那次内容会丢掉，或者退回去存原文。只放宽写记忆这一步。Mem0 在 `qwen4-max` 上的第 1 遍是放宽之前写的，约 3,700 次写入里只有 2 次被截断，照用。
+- **每次请求最多等多久**：外网 5 分钟，本机 15 分钟，各方法自己的超时和重试都不用。
 - **MemoryOS** 的总结门槛从 5 降到 1.5，否则在这么短的历史上几乎不总结。MemoryData 原本会把它总结出的画像从回答材料里删掉，在授权数据上保留。它同时会给模型看原始对话，所以"写宽"的影响可能比 Mem0 小。
 - **A-MEM** 写完后按配置的检索方式重建一次索引。它边写边建的索引和重新加载后的不同，不统一的话，首次运行和续跑的检索结果会不一样。
 

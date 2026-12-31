@@ -102,7 +102,7 @@ def steps(wave, a):
 def launch(step, a):
     """跑一步。返回码不是 0 就停下，修好后用同一条命令接着跑"""
     more = {"run": ["--base-url", a.base_url, "--embedding-model", a.embedding_model, "--embedding-base-url", a.embedding_base_url, "--embedding-dim", str(a.embedding_dim)],
-            "final_exam": ["--base-url", a.base_url, "--memory-trap", a.memory_trap, "--workers", str(a.workers)],
+            "final_exam": ["--base-url", a.base_url, "--memory-trap", a.memory_trap, "--workers", str(a.workers), *(["--door-base-url", a.door_base_url] if a.door_base_url and "--door-model" in step else [])],
             "locomo_score": ["--base-url", a.base_url, "--workers", str(a.workers)]}[step[0]]
     return subprocess.run([sys.executable, "-m", f"experiments.{step[0]}", *step[1:], *more], cwd=ROOT).returncode
 
@@ -118,6 +118,7 @@ def main():
     ap.add_argument("--embedding-dim", type=int, required=True)
     ap.add_argument("--hosts", nargs="+", choices=["mem0", *OTHERS], default=["mem0", *OTHERS], help="first、next 用：只跑这几种方法。可以开几个终端分头跑，全跑完后再用不带 --hosts 的同一条命令跑一次，出总表和总检查")
     ap.add_argument("--door-models", nargs="*", default=[], help="params 用：另外试哪几个更便宜的模型来问门")
+    ap.add_argument("--door-base-url", help="params 用：--door-models 在哪个接口上，和 --base-url 不同时才写")
     ap.add_argument("--users", type=int, help="走流程用：每套数据只用前 N 个用户")
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--dry-run", action="store_true")

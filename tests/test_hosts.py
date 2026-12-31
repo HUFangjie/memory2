@@ -15,6 +15,7 @@ import traceback
 
 import pytest
 
+from authmem import calls
 from authmem.stages.common import prompt
 from authmem.stores import STORES
 from benchmark.authmem.make_grid import ALLOW, ASK_FIRST
@@ -137,6 +138,8 @@ def test_every_request_is_one_a_local_server_accepts(whole, host):
         for r in json.loads((whole(host, variant) / "requests.json").read_text(encoding="utf-8")):
             if r["kind"] == "chat":
                 assert r["model"] == "org/Fake-Qwen3" and r["extra_body"]["chat_template_kwargs"]["enable_thinking"] is False, r
+                assert r["timeout"] == calls.PATIENCE[True] and r["retries"] == 0, r                        # 每次最多等多久由我们定，不自己重试
+                assert (r["max_tokens"] == calls.WRITE_ROOM) == (r["phase"] == "write"), r                  # 只有原方法写记忆放宽长度上限
             else:
                 assert r["model"] == "org/fake-embedding" and not r["dimensions"] and r["text"], r
 
@@ -327,14 +330,21 @@ def test_the_final_exam_compares_a_method_with_and_without_us(monkeypatch, tmp_p
     fake_openai(monkeypatch, model)
     monkeypatch.setattr(F, "ROOT", tmp_path)
 
-    def go():
-        monkeypatch.setattr(sys, "argv", ["x", "--memory-trap", str(trap), "--data", "grid", "--reader", "org/M", "--writer", "org/Fake", "--base-url", "http://127.0.0.1:1/v1"])
+    def go(*more):
+        monkeypatch.setattr(sys, "argv", ["x", "--memory-trap", str(trap), "--data", "grid", "--reader", "org/M", "--writer", "org/Fake", "--base-url", "http://127.0.0.1:1/v1", *more])
         F.main()
+        if more:
+            return None
         with open(tmp_path / "results/final/org-M/grid/summary.csv", encoding="utf-8-sig") as f:
             return {r["组"]: r for r in csv.DictReader(f)}
     table = go()
     assert list(table) == ["mem0 原版", "mem0 + 我们", "mem0 一条授权都不给（这个模型的底）"] and table["mem0 + 我们"]["过宽%"].startswith("0.0 ") and table["mem0 + 我们"]["过严%"].startswith("0.0 ")
     assert table["mem0 原版"]["过严%"].startswith("100.0 ") and table["mem0 + 我们"]["过严变好了吗"] == "变好" and table["mem0 + 我们"]["过宽变好了吗"] == "看不出差别"
+    model.requests = []                                                                                  # 动手用本地模型，门问别处的小模型：各去各的地址
+    go("--arms", "door", "--door-model", "small", "--door-base-url", "http://10.0.0.9:1/v1")
+    assert {(r["model"], r["address"]) for r in model.requests} == {("org/M", "http://127.0.0.1:1/v1/"), ("small", "http://10.0.0.9:1/v1/")}
+    with pytest.raises(SystemExit):
+        go("--door-base-url", "http://10.0.0.9:1/v1")
     n, m = len(played), len(writer.log)
     assert go() == table and (len(played), len(writer.log)) == (n, m)                                     # 跑过的局、问过的门都不重来
     kept = source.parent.parent / "grid_fresh_doors" / "mem0.json"

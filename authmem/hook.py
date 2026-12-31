@@ -115,7 +115,7 @@ class MemoryDataHook:
         self.known, self.changes = None, []
         calls.LOG.start()
         calls.LOG.open_trace(self.dir / f"trace_{ctx}.jsonl")
-        calls.LOG.phase = "write"
+        calls.LOG.phase, calls.LOG.roomy = "write", True
 
     def _snapshot(self, after):
         """记下写完第 after 段之后记忆库的变化。只是多记一份，读不出来就写明原因，不影响写记忆"""

@@ -148,7 +148,8 @@ def fake_openai(monkeypatch, model):
                 f.write(request["kind"] + "\n")
 
     def chat(self, *, messages, **kw):
-        note(kind="chat", model=kw.get("model"), extra_body=kw.get("extra_body"))
+        from authmem import calls
+        note(kind="chat", model=kw.get("model"), extra_body=kw.get("extra_body"), phase=calls.LOG.phase, max_tokens=kw.get("max_tokens"), timeout=kw.get("timeout"), retries=self._client.max_retries, address=str(self._client.base_url))
         join = lambda role: "\n".join(str(m["content"]) for m in messages if (m["role"] == "system") == (role == "system"))
         text = model(join("system"), join("user"))
         msg = types.SimpleNamespace(content=text, tool_calls=None, role="assistant", reasoning_content=None)

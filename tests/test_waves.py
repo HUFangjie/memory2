@@ -21,6 +21,7 @@ MODEL = "org/Fake-Qwen3"
 SERVICE = ["--base-url", "http://127.0.0.1:1/v1"]
 
 
+REAL_LAUNCH = W.launch                                                # 下面会把 W.launch 换成在进程内跑
 MUTE = []                                                             # 问门时碰到这几句就一直不按格式回答
 
 
@@ -339,6 +340,17 @@ def test_whatever_changes_upstream_is_noticed_downstream(world, monkeypatch, cap
     for kind in ("memories", "written"):                              # 长历史中途存的那几份
         spoil(next((source / "long_first1/mem0/door-at30/r1").rglob(f"{kind}_0.json")), lambda x: x.pop() if isinstance(x, list) else x["episodes"].pop())
     assert tried > 40 and failing() == []
+
+
+def test_only_the_door_goes_to_the_other_address(monkeypatch):
+    import argparse
+    sent = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: sent.append(cmd) or argparse.Namespace(returncode=0))
+    a = argparse.Namespace(model="local", users=None, hosts=["mem0"], door_models=["small"], memory_trap="t", base_url="here", door_base_url="there", embedding_model="e", embedding_base_url="u", embedding_dim=1, workers=6)
+    monkeypatch.setattr(W, "mem0_ready", lambda a: [])
+    for step in W.steps("params", a):
+        REAL_LAUNCH(step, a)
+    assert sent and all(("--door-base-url" in c) == ("--door-model" in c) and c[c.index("--base-url") + 1] == "here" for c in sent)
 
 
 def test_a_new_locomo_answer_is_judged_again(world, monkeypatch, capsys):

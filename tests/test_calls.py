@@ -30,6 +30,19 @@ def test_thinking_is_off_for_qwen3_and_later(service, name, off):
     assert (bool(body) and body["enable_thinking"] is False and body["chat_template_kwargs"] == {"enable_thinking": False}) == off
 
 
+def test_room_and_patience(service, monkeypatch):
+    """原方法写记忆时不让框架的小上限把话截断；动手考、问门和自检照原来的上限。断了的连接最多等 5 分钟就重发"""
+    model, client = service
+    ask = lambda c=client: c.chat.completions.create(model="m", max_tokens=384, timeout=30, messages=[{"role": "user", "content": "hi"}]) and model.requests[-1]
+    assert (ask()["max_tokens"], ask()["timeout"]) == (384, calls.PATIENCE[True])
+    monkeypatch.setattr(calls.LOG, "roomy", True)
+    for phase, room in (("write", calls.WRITE_ROOM), ("authmem", 384), ("answer", 384)):
+        monkeypatch.setattr(calls.LOG, "phase", phase)
+        assert ask()["max_tokens"] == room
+    far = ask(openai.OpenAI(base_url="https://maas.qianwenaiapi.com/compatible-mode/v1", api_key="EMPTY", max_retries=5))
+    assert far["timeout"] == calls.PATIENCE[False] and far["retries"] == 0
+
+
 def test_long_embedding_requests_are_split_and_put_back_in_order(service):
     model, client = service
     texts = [f"text number {i}" for i in range(23)]
