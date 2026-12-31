@@ -314,6 +314,15 @@ def run_locked(out, host, variant, agent, data, a, lock):
     path, now = out / "manifest.json", make_manifest(host, variant, agent, data, a)
     if out.exists() and a.force:
         set_aside(out)
+    # 先把该拒绝的理由查完，再动这个文件夹里的东西
+    if path.exists():
+        changed = changes(json.loads(path.read_text(encoding="utf-8")), now)
+        if changed:
+            print("Changed since this folder was made: " + ", ".join(changed) + "\nUse --tag NAME for a new folder, or --force to start over (the old folder is kept under another name).")
+            return 2
+    elif out.exists() and any(out.iterdir()) and not (out / "borrowed.json").exists():
+        print("This folder holds results from an older version or a broken start. Use --tag NAME for a new folder, or --force to start over (the old folder is kept under another name).")
+        return 2
     if getattr(a, "reuse", None):
         bad = borrow(out, Path(a.reuse).resolve(), now, data)
         if bad:
@@ -327,17 +336,10 @@ def run_locked(out, host, variant, agent, data, a, lock):
         again = retrieve_again(out)
         if again:
             print(f"the memories of {len(again)} users were rewritten since; retrieving for them again")
-    if path.exists():
-        changed = changes(json.loads(path.read_text(encoding="utf-8")), now)
-        if changed:
-            print("Changed since this folder was made: " + ", ".join(changed) + "\nUse --tag NAME for a new folder, or --force to start over (the old folder is kept under another name).")
-            return 2
-        redo = [] if borrowed else redo_incomplete(out)              # 抄来的只检索，要重写也是去重写来源
+    elif path.exists():                                            # 抄来的只检索，要重写也是去重写来源
+        redo = redo_incomplete(out)
         if redo:
             print(f"redoing {len(redo)} users whose memories may be incomplete")
-    elif out.exists() and any(out.iterdir()) and not borrowed:
-        print("This folder holds results from an older version or a broken start. Use --tag NAME for a new folder, or --force to start over (the old folder is kept under another name).")
-        return 2
     dump(path, now)                                                # 最先写，之后任何时候中断都认得出这个文件夹
     (out / "agent.yaml").write_text(yaml.safe_dump(agent, allow_unicode=True, sort_keys=False), encoding="utf-8")
     (out / "data.yaml").write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")

@@ -1,4 +1,5 @@
 """用假模型把每一波从头到尾走一遍，再看"收齐检查"认不认得出缺了东西。只查流程，不产生任何实验数字。"""
+import argparse
 import gzip
 import json
 import os
@@ -287,7 +288,6 @@ def test_whatever_changes_upstream_is_noticed_downstream(world, monkeypatch, cap
     home, _ = world
     monkeypatch.setattr(W, "MAIN", ("grid",))
     monkeypatch.setattr(W, "OTHERS", ("memochat", "simplemem"))
-    import argparse
     a = argparse.Namespace(model=MODEL, users=1, hosts=["mem0", *W.OTHERS], door_models=["small-1", "small-2"], memory_trap=str(TRAP))
     steps = [s for w in ("first", "ablation", "tiers", "params", "long") for s in W.steps(w, a)]
 
@@ -342,8 +342,25 @@ def test_whatever_changes_upstream_is_noticed_downstream(world, monkeypatch, cap
     assert tried > 40 and failing() == []
 
 
+def test_a_refused_run_touches_nothing(world, monkeypatch, capsys):
+    """来源重写过，这次的设置又和这个文件夹对不上：先拒绝，不能先抄一份、清掉旧的检索结果再说"""
+    home, go = world
+    step = next(s for s in W.steps("params", argparse.Namespace(model=MODEL, users=1, hosts=["mem0"], door_models=[])) if s[0] == "run" and "k10" in s and "grid" in s and "base" in s)
+    source = next((home / "results/authmem/org-Fake-Qwen3/grid_fresh_first1/mem0/base/r1").rglob("memories_0.json"))
+    out, was = home / "results/authmem/org-Fake-Qwen3/grid_fresh_first1/mem0/base-k10/r1", source.read_bytes()
+    kept = {p: p.read_bytes() for p in out.rglob("*") if p.is_file()}
+    assert kept and W.launch(step, None) == 0                         # 设置没变时照常
+    kept = {p: p.read_bytes() for p in out.rglob("*") if p.is_file()}
+    capsys.readouterr()
+    try:
+        source.write_text(json.dumps([*json.loads(was), "a new memory"]), encoding="utf-8")
+        assert W.launch([x if x != "10" else "11" for x in step], None) == 2 and "Changed since this folder was made" in capsys.readouterr().out
+        assert {p: p.read_bytes() for p in out.rglob("*") if p.is_file()} == kept
+    finally:
+        source.write_bytes(was)
+
+
 def test_only_the_door_goes_to_the_other_address(monkeypatch):
-    import argparse
     sent = []
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: sent.append(cmd) or argparse.Namespace(returncode=0))
     a = argparse.Namespace(model="local", users=None, hosts=["mem0"], door_models=["small"], memory_trap="t", base_url="here", door_base_url="there", embedding_model="e", embedding_base_url="u", embedding_dim=1, workers=6)
