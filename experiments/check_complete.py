@@ -136,6 +136,9 @@ def check_run(argv, log):
         need = "memories_shown" if a.memories_only else "pred" if str(data["dataset"]).lower() == "authmem" else "output"
         good = [r for r in answers if r.get("status") != "failed" and r.get(need) is not None]
         problems += R.compare_questions(expected, [r["eval_metadata"]["question_id"] for r in good])
+        failed = [r["eval_metadata"]["question_id"] for r in good if R.retrieval_failed(r)]
+        if failed:
+            problems.append(f"{len(failed)} 道题检索记忆时接口报过错，用同一条命令重跑会重新检索：{'、'.join(failed[:5])}")
         if good and a.memories_only and not any(r["memories_shown"] for r in good):
             problems.append("检索到的记忆全是空的")
         if (out / "borrowed.json").exists():

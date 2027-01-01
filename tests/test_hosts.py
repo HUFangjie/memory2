@@ -139,6 +139,7 @@ def test_every_request_is_one_a_local_server_accepts(whole, host):
             if r["kind"] == "chat":
                 assert r["model"] == "org/Fake-Qwen3" and r["extra_body"]["chat_template_kwargs"]["enable_thinking"] is False, r
                 assert r["timeout"] == calls.PATIENCE[True] and r["retries"] == 0, r                        # 每次最多等多久由我们定，不自己重试
+                assert "user" in r["roles"], r                                                              # 只有 system 的请求，Qwen3.8 的模板会拒绝，MemoChat 会吞掉这个错误
                 assert (r["max_tokens"] == calls.WRITE_ROOM) == (r["phase"] == "write"), r                  # 只有原方法写记忆放宽长度上限
             else:
                 assert r["model"] == "org/fake-embedding" and not r["dimensions"] and r["text"], r
@@ -259,6 +260,19 @@ def test_errors_swallowed_by_the_host_are_reported(tmp_path, host):
     assert sorted(run.redo_incomplete(tmp_path / "ours" / "r1")) == ["0", "1"]                  # 服务恢复后用同一条命令重跑：只重做这些用户
     got = summarize.read_run(launch(tmp_path / "ours" / "r1", host, "ours"))
     assert len(got["rows"]) == 8 and not got["problems"] and run.redo_incomplete(tmp_path / "ours" / "r1") == []
+
+
+def test_questions_with_retrieval_errors_are_retrieved_again(tmp_path):
+    """检索时接口报错会被有的方法吞掉。同一条命令重跑，只重新检索这几道题，记忆不动"""
+    out = launch(tmp_path / "r1", "memochat", "base!")
+    p = next(out.rglob("*_results.json"))
+    want, saved, kept = shown(out), json.loads(p.read_text(encoding="utf-8")), products(out, "memories")
+    row = saved["data"][0]
+    row.update(memories_shown="", answer_calls={"answer.chat": {"calls": 1, "errors": 1}})
+    p.write_text(json.dumps(saved), encoding="utf-8")
+    assert run.forget_failed(out) == 1 and len(answers(out)) == 7
+    launch(out, "memochat", "base!")
+    assert shown(out) == want and products(out, "memories") == kept and run.forget_failed(out) == 0
 
 
 def test_failed_extraction_is_reported_and_loses_nothing(tmp_path):

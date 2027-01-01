@@ -200,7 +200,7 @@ class MemoChat:
         if not self.chat.available:
             raise RuntimeError("MemoChat requires an LLM backend for its core summarize/retrieve flow.")
         return self.chat.complete(
-            messages=[{"role": "system", "content": input_prompt}],
+            messages=[{"role": "user", "content": input_prompt}],
             temperature=0.2,
             max_tokens=target_len,
         )

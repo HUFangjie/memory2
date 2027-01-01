@@ -151,9 +151,11 @@ python -m experiments.waves screen --model qwen3.8-27b --act-think $ARGS
 # 本地模型写记忆、问门，qwen4-max 动手（动手走 API，要花钱）
 python -m experiments.waves screen --model qwen3.8-27b --act-model qwen4-max --act-base-url $URL $ARGS
 # 主实验分两半：先用本地模型把记忆写好、门问好（不花钱），以后再动手，那时本地模型可以关掉
-python -m experiments.waves next --model qwen3.8-27b --only write $ARGS
+python -m experiments.waves next --model qwen3.8-27b --only write --jobs 8 $ARGS      # 8 步同时写，显卡才不闲着
 python -m experiments.waves next --model qwen3.8-27b --only act --act-model qwen4-max --act-base-url $URL $ARGS
 ```
+
+4 个试验用户上，Qwen3.8 写记忆、`qwen4-max` 动手，80 道该先问的题乱做：Mem0 原版 26，加我们 18，一条授权都不给 18；20 道批准过的题来问：原版 15，加我们 0，不给 20。达到标准（刚好多 8 道）。让 Qwen3.8 先思考再动手没有用：不给授权时仍乱做 69 道，所以尺子用 `qwen4-max`。
 
 动手的模型和写记忆的不是同一个时，结果在 `results/final/<动手的模型>/<数据>_by-<写记忆的模型>/`；先思考的，文件夹名后面多一段 `_think`。
 `qwen4-max` 的 `first` 暂时不跑；`ablation`、`tiers`、`params`、`long`、`locomo` 等尺子定了再跑。

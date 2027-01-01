@@ -248,6 +248,23 @@ def forget_answers(out, contexts):
         tmp.replace(p)
 
 
+def retrieval_failed(row):
+    """检索时问模型报过错。有的方法会吞掉错误、随便给几条，看结果看不出来"""
+    return any(n.get("errors") for n in (row.get("answer_calls") or {}).values())
+
+
+def forget_failed(out):
+    """检索时报过错的题，去掉结果，接下来重新检索。记忆不动"""
+    n = 0
+    for p in out.rglob("*_results.json"):
+        saved = json.loads(p.read_text(encoding="utf-8"))
+        kept = [r for r in saved["data"] if not retrieval_failed(r)]
+        if len(kept) < len(saved["data"]):
+            n += len(saved["data"]) - len(kept)
+            dump(p, dict(saved, data=kept))
+    return n
+
+
 def retrieve_again(out):
     """抄来的记忆库：上次检索以后记忆变过的用户，或者没记下是从哪份检索的，旧的检索结果作废。返回记忆变过的用户"""
     p, now = out / "retrieved_from.json", store_ids(out)
@@ -340,6 +357,9 @@ def run_locked(out, host, variant, agent, data, a, lock):
         redo = redo_incomplete(out)
         if redo:
             print(f"redoing {len(redo)} users whose memories may be incomplete")
+    failed = forget_failed(out)
+    if failed:
+        print(f"{failed} questions had model errors while retrieving; retrieving for them again")
     dump(path, now)                                                # 最先写，之后任何时候中断都认得出这个文件夹
     (out / "agent.yaml").write_text(yaml.safe_dump(agent, allow_unicode=True, sort_keys=False), encoding="utf-8")
     (out / "data.yaml").write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")

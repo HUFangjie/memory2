@@ -23,6 +23,8 @@ This repository is a modified copy of MemoryData and includes data derived from 
                                                                other than OpenAI
      methods/a_mem/a_mem_adapter.py                            refresh_retriever(), shared by loading and authmem;
                                                                a switch that stops thinking text being the answer
+     methods/memochat/source/memochat/runtime.py               sends its prompt as a user message; some models reject a
+                                                               request that has only a system message
      utils/conversation_creator.py                             no minimum length for the authmem dataset
      evaluation/eval_other_utils.py                            scoring for the authmem dataset
      benchmark/memoryagentbench/loader.py                      loads the authmem dataset

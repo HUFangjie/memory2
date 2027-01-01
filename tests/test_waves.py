@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -384,6 +385,32 @@ def test_writing_and_acting_go_to_their_own_address(monkeypatch):
         assert len(exams) == 2 and len(sent) == (6 if only == "write" else 2) and all(at(c, "--base-url") == "here" for c in sent if c not in exams)
         assert all(("--doors-only" in c) == (only == "write") and at(c, "--reader") == "cloud" and at(c, "--writer") == "local" for c in exams)
         assert all((at(c, "--base-url"), "--door-base-url" in c and at(c, "--door-base-url")) == (("here", False) if only == "write" else ("there", "here")) for c in exams)
+
+
+def test_writing_steps_can_run_side_by_side(world, monkeypatch, capsys):
+    """--jobs：写记忆几步同时跑，慢的先开始；都写完才问门。有一步没跑成，别的写完再停，不往下走"""
+    import threading
+    home, go = world
+    for fails in ((), ("lightmem",)):
+        order, busy, most, lock = [], [0], [0], threading.Lock()
+
+        def launch(step, a):
+            with lock:
+                order.append(step)
+                busy[0] += 1
+                most[0] = max(most[0], busy[0])
+            time.sleep(0.03)
+            with lock:
+                busy[0] -= 1
+            return int(any(h in step for h in fails))
+        monkeypatch.setattr(W, "launch", launch)
+        code = go("next", "--only", "write", "--jobs", "8")
+        assert "没跑成" in code if fails else code == 1                                                   # 都没真的写，收齐检查不会过
+        out, runs = capsys.readouterr().out, [s for s in order if s[0] == "run"]
+        assert len(runs) == 24 and most[0] > 1 and order[:24] == runs and "simplemem" in order[0]
+        assert len(order) == (24 if fails else 26) and ("查收齐没有" in out) == (not fails)
+    with pytest.raises(AssertionError):                                                                  # 别的波次前后有依赖，不许同时跑
+        assert go("params", "--door-models", "m", "--jobs", "2") == 1
 
 
 def test_another_model_can_act_on_the_same_memories(world, monkeypatch, capsys):

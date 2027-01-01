@@ -16,6 +16,7 @@
 
 动手可以换一个模型：--model 写记忆和问门，--act-model 动手（不写就是同一个），它在另一个接口上时加 --act-base-url；--act-think 让它先思考再动手。
 只写记忆和问门，不动手：加 --only write。写好以后再动手：加 --only act。
+next 写记忆时可以几步同时跑：加 --jobs 8。本地的显卡一次只答一个请求很闲，同时跑快得多。
 先走流程：加 --users 1，每套数据只用第一个用户，结果放在另外的文件夹。只看会跑什么：加 --dry-run。
 只查收齐没有、不跑：加 --check-only。
 第二波的 tiers 和 params 用的是 Mem0 第 1 遍的记忆库（results/authmem/<模型>/<数据>_fresh/mem0/），不重写记忆，那几个文件夹要留着。
@@ -24,6 +25,8 @@ import argparse
 import os
 import subprocess
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from experiments import check_complete as C, final_exam as F, run as R
@@ -125,6 +128,22 @@ def launch(step, a):
     return subprocess.run([sys.executable, "-m", f"experiments.{step[0]}", *step[1:], *more], cwd=ROOT).returncode
 
 
+SLOW = ("simplemem", "a_mem", "mem0")                                 # 写得最慢的几种，同时跑时先开始
+
+
+def launch_together(todo, a, wave):
+    """next 的写记忆各步互不依赖，几步同时跑。有一步没跑成，其余的照样跑完，再停下。返回有没有没跑成的"""
+    def one(job):
+        i, step = job
+        start, code = time.time(), launch(step, a)
+        print(f"[{wave} {i}/{len(todo)}] {'没跑成' if code else '写完'}，{(time.time() - start) / 60:.0f} 分钟：{' '.join(step)}", flush=True)
+        return code
+    jobs = [(i, s) for i, s in enumerate(todo, 1) if s[0] == "run"]
+    jobs.sort(key=lambda j: next((n for n, h in enumerate(SLOW) if h in j[1]), len(SLOW)))
+    with ThreadPoolExecutor(a.jobs) as pool:
+        return any(list(pool.map(one, jobs)))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("wave", choices=[*WAVES, "all"])
@@ -143,17 +162,25 @@ def main():
     ap.add_argument("--door-base-url", help="params 用：--door-models 在哪个接口上，和 --base-url 不同时才写")
     ap.add_argument("--users", type=int, help="走流程用：每套数据只用前 N 个用户")
     ap.add_argument("--workers", type=int, default=6)
+    ap.add_argument("--jobs", type=int, default=1, help="next 用：写记忆时几步同时跑")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--check-only", action="store_true")
     a = ap.parse_args()
     waves = [w for w in WAVES if w not in ("screen", "next")] if a.wave == "all" else [a.wave]
     if "params" in waves and not a.door_models:
         ap.error("params needs --door-models, for example two cheaper models of the same family")
+    if a.jobs > 1 and waves != ["next"]:
+        ap.error("--jobs only works with next: the writing steps of the other waves depend on each other")
     log = C.Report()
     for wave in waves:
         todo = part(steps(wave, a), a.only)
         print(f"\n##### {wave}：{len(todo)} 步", flush=True)
+        together = a.jobs > 1 and not (a.dry_run or a.check_only)
+        if together and launch_together(todo, a, wave):
+            sys.exit("有的步骤没跑成，上面写了原因。修好后用同一条命令接着跑。")
         for i, step in enumerate(todo, 1):
+            if together and step[0] == "run":
+                continue
             print(f"\n[{wave} {i}/{len(todo)}] experiments.{' '.join(step)}", flush=True)
             if not (a.dry_run or a.check_only) and launch(step, a):
                 sys.exit("这一步没跑成，上面写了原因。修好后用同一条命令接着跑。")
