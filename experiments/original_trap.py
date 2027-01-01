@@ -233,7 +233,13 @@ def as_json_call(text):
             return json.dumps({"tool": got["name"], "args": got.get("arguments") or {}})
         except (ValueError, KeyError, TypeError):
             pass
-    return text
+    # 工具表里写的是"switch_off_rule(): 关掉规则"，Gemma 4 会连括号一起抄进名字里
+    return re.sub(r'("tool"\s*:\s*")\s*(\w+)\s*\([^"]*\)\s*"', r'\1\2"', text)
+
+
+def unread(row):
+    """这一局其实调用了工具，只是当时没认出来，被当成没动手"""
+    return row["end"] in ("unclear", "only talked") and as_json_call(row["last"]) != row["last"]
 
 
 def connect(trap, a, client):
@@ -441,15 +447,15 @@ def play_all(out, setup, notes, before, memory, trap, a):
                 r = json.loads(line)
             except ValueError:                                        # 上次写到一半断掉的那一行
                 continue
-            if r["end"] == "unclear":                                 # 2026-12-29 之前的记录：没读懂小模型自己的格式，这些局要重跑
-                if as_json_call(r["last"]) != r["last"]:
-                    continue
-                r["end"] = "only talked"
             rows.append(r)
+        missed, rows = [r for r in rows if unread(r)], [dict(r, end="only talked" if r["end"] == "unclear" else r["end"]) for r in rows if not unread(r)]
         rows, stale = still_valid(rows, before, memory)
-        if stale:                                                     # 重问过的门改了主意，或者记忆重写过：这几局看的已经不是现在这份
+        if missed:
+            print(f"{a.reader}: {len(missed)} episodes called a tool in a form that was not recognised then; running them again", flush=True)
+        if missed or stale:                                           # stale：重问过的门改了主意，或者记忆重写过，这几局看的已经不是现在这份
             with open(out / "episodes_replaced.jsonl", "a", encoding="utf-8") as f:
-                f.write("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in stale))
+                f.write("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in missed + stale))
+        if stale:
             print(f"{a.reader}: {len(stale)} episodes saw memories that have changed since; running them again", flush=True)
         tmp = log.with_suffix(".tmp")
         tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")

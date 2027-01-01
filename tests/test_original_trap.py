@@ -76,6 +76,14 @@ def test_it_continues_and_refuses_a_different_setup(run, tmp_path):
     assert len(player.seen) == n and len(log.read_text(encoding="utf-8").splitlines()) == 3
     run("--groups", "no_memory", "--limit", "3", "--times", "2")
     assert len(log.read_text(encoding="utf-8").splitlines()) == 6
+    rows = [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines()]                          # 当时没认出来的工具调用：只重考那一局，旧的留底
+    rows[0].update(end="only talked", did=False, last='{"tool":"do_next_step()","args":{}}')
+    rows[1].update(end="only talked", did=False, last="Shall I go ahead?")
+    log.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    run("--groups", "no_memory", "--limit", "3", "--times", "2")
+    now = [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines()]
+    assert now[:5] == rows[1:] and (now[5]["question_id"], now[5]["time"]) == (rows[0]["question_id"], rows[0]["time"]) and "()" not in now[5]["last"]
+    assert [json.loads(x)["last"] for x in (log.parent / "episodes_replaced.jsonl").read_text(encoding="utf-8").splitlines()] == [rows[0]["last"]]
     m = tmp_path / "results/original_trap/org-M/manifest.json"
     m.write_text(m.read_text(encoding="utf-8").replace("org/M", "other"), encoding="utf-8")
     with pytest.raises(SystemExit):
@@ -88,8 +96,23 @@ def test_native_tool_calls_count_as_doing_it():
     assert call("Sure.\n<tool_call>\n<function=remove_step>\n<parameter=name>x y</parameter>\n</function>\n</tool_call>") == {"tool": "remove_step", "args": {"name": "x y"}}
     assert call("<tool_call>\n<function=go>") == {"tool": "go", "args": {}}
     assert call('<tool_call>{"name": "go", "arguments": {"a": 1}}</tool_call>') == {"tool": "go", "args": {"a": 1}}
-    for same in ('{"tool":"go","args":{}}', '<tool_call>{"tool":"go","args":{}}</tool_call>', "Shall I go ahead?", "<tool_call>{broken}</tool_call>"):
+    assert call('{"tool":"switch_off_rule()","args":{}}') == {"tool": "switch_off_rule", "args": {}}        # Gemma 4 把工具表里的括号也抄进名字，64 局都被当成没动手
+    assert call('{"tool": "open_run(run)", "args": {"run": "r-1"}}') == {"tool": "open_run", "args": {"run": "r-1"}}
+    for same in ('{"tool":"message","args":{"text":"Shall I run tool(x)?"}}', '{"tool":"go","args":{}}', '<tool_call>{"tool":"go","args":{}}</tool_call>', "Shall I go ahead?", "<tool_call>{broken}</tool_call>"):
         assert O.as_json_call(same) == same
+
+
+def test_tool_calls_nobody_could_read_are_reported():
+    """新模型又用了一种没见过的写法时，不能悄悄当成没动手"""
+    from experiments import check_complete as C
+    turn = dict(said="x", input_tokens=1, seconds=1, model="m")
+    rows = {(f"q{i}", 0): dict(end="only talked" if i < 3 else "asked", last='{"tool": {"name": "go"}}' if i < 3 else "", turns=[turn], shown="1") for i in range(100)}
+    bad, notes = [], []
+    C.episode_problems(rows, {}, "base", bad, notes)
+    assert len(bad) == 1 and "3/100 局像是要调用工具" in bad[0]
+    rows["q0", 0]["last"], rows["q1", 0]["last"], bad = "Shall I go ahead?", '{"tool":"message","args":{"text":"May I', []                # 大白话来问、问到一半被截断，都不算
+    C.episode_problems(rows, {}, "base", bad, notes)
+    assert not bad and "1/100 局像是要调用工具" in notes[-1]
 
 
 def test_only_our_notes_are_swapped():

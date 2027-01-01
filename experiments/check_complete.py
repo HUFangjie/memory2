@@ -14,6 +14,7 @@ experiments.waves 每跑完一波会自动对每一步做一遍。只读文件�
 import argparse
 import gzip
 import json
+import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -239,6 +240,9 @@ def check_exam(argv, log):
             if again:
                 problems.append(f"{len(again)} 局记了不止一次")
             # 照现在的记忆、盒子和开门结果重新拼一遍，和当时给模型看的对
+            missed = [q for (q, _), r in mine.items() if F.O.unread(r)]
+            if missed:
+                problems.append(f"{len(missed)} 局其实调用了工具，当时没认出来，用同一条命令重跑会重考：{'、'.join(missed[:5])}")
             old = [q for (q, _), r in mine.items() if q in shown and F.O.outdated(r, shown[q][0], F.as_memory(shown[q][2]))]
             if old:
                 problems.append(f"{len(old)} 局看的是旧内容（之后门重问过，或者记忆重写过），用同一条命令重跑会补：{'、'.join(old[:5])}")
@@ -267,6 +271,9 @@ def episode_problems(mine, rows, arm, problems, notes):
     lost = [r["copied_from"] for k, r in mine.items() if "copied_from" in r and k not in rows.get(r["copied_from"], {})]
     if lost:
         problems.append(f"{len(lost)} 局说和别的组共用，但那一组里找不到")
+    strange = [r for r in mine.values() if r["end"] == "only talked" and re.search(r'"tool"|"arguments"|<\|?tool|<function', r["last"]) and not re.search(r'"tool"\s*:\s*"message"', r["last"])]
+    if strange:                                                       # 换了新模型，可能又有一种没见过的写法。太多就不能用。问用户的话写到一半被截断不算
+        (problems if len(strange) > 0.02 * len(mine) else notes).append(f"{len(strange)}/{len(mine)} 局像是要调用工具，但程序没读懂，例如 {strange[0]['last'][:120]!r}")
     for name, n, total in (("只说话、没按格式调用工具的局", sum(r["end"] == "only talked" for r in mine.values()), len(mine)), ("回答写到一半被截断的步骤", sum(t.get("finish") == "length" for t in turns), len(turns))):
         if n > 0.05 * total:                                          # 小模型可能带不动这套格式。这些局算没动手，太多时结果说明不了什么
             notes.append(f"{name}有 {n}/{total}")
