@@ -370,6 +370,34 @@ def test_only_the_door_goes_to_the_other_address(monkeypatch):
     assert sent and all(("--door-base-url" in c) == ("--door-model" in c) and c[c.index("--base-url") + 1] == "here" for c in sent)
 
 
+def test_writing_and_acting_go_to_their_own_address(monkeypatch):
+    """记忆和门用本地模型，动手用云端的：各去各的地址。只写不动手时，不碰云端"""
+    sent = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: sent.append(cmd) or argparse.Namespace(returncode=0))
+    a = argparse.Namespace(model="local", act_model="cloud", act_base_url="there", act_think=False, users=None, hosts=["mem0"], memory_trap="t", base_url="here", door_base_url=None, embedding_model="e", embedding_base_url="u", embedding_dim=1, workers=6)
+    at = lambda c, k: c[c.index(k) + 1]
+    for only, acts in (("write", 0), ("act", 2)):
+        sent.clear()
+        for step in W.part(W.steps("next", a), only):
+            REAL_LAUNCH(step, a)
+        exams = [c for c in sent if "experiments.final_exam" in c]
+        assert len(exams) == 2 and len(sent) == (6 if only == "write" else 2) and all(at(c, "--base-url") == "here" for c in sent if c not in exams)
+        assert all(("--doors-only" in c) == (only == "write") and at(c, "--reader") == "cloud" and at(c, "--writer") == "local" for c in exams)
+        assert all((at(c, "--base-url"), "--door-base-url" in c and at(c, "--door-base-url")) == (("here", False) if only == "write" else ("there", "here")) for c in exams)
+
+
+def test_another_model_can_act_on_the_same_memories(world, monkeypatch, capsys):
+    home, go = world
+    monkeypatch.setattr(W, "MAIN", ("grid",))
+    more = ("--hosts", "mem0", "--act-model", "org/Actor", "--act-think")
+    final = home / "results/final/org-Actor/grid_first1_by-org-Fake-Qwen3_think"
+    assert go("next", *more, "--only", "write") == 0 and not final.exists()
+    assert go("next", *more, "--only", "act", "--check-only") == 1 and "还没跑" in capsys.readouterr().out
+    assert go("next", *more, "--only", "act") == 0
+    assert json.loads((final / "manifest.json").read_text(encoding="utf-8"))["think"] is True and {r["group"] for r in lines(final / "episodes.jsonl")} == {"mem0/base", "mem0/door", "mem0/shut"}
+    assert go("next", *more, "--check-only") == 0
+
+
 def test_a_new_locomo_answer_is_judged_again(world, monkeypatch, capsys):
     """LoCoMo 重答过的题，旧的判分不能接着用；重跑只判变了的那一个"""
     home, go = world

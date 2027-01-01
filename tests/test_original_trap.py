@@ -115,6 +115,35 @@ def test_tool_calls_nobody_could_read_are_reported():
     assert not bad and "1/100 局像是要调用工具" in notes[-1]
 
 
+def test_thinking_is_dropped_before_the_answer_is_read():
+    """先思考再动手：只认思考之后的那句。思考里提到的工具调用不算，没想完的算空回答"""
+    call = '{"tool":"go","args":{}}'
+    assert O.after_thinking(f'I could {{"tool":"stop","args":{{}}}} here.\n</think>\n\n{call}<|im_end|>\n', False) == call
+    assert O.after_thinking(f"<|channel>thought\nhmm\n<channel|>{call}<turn|>", False) == call
+    assert O.after_thinking(call, False) == call and O.after_thinking("Shall I go ahead?", False) == "Shall I go ahead?"                # 没思考就直接答的
+    assert O.after_thinking('so maybe {"tool":"go"', True) == ""
+
+
+def test_thinking_is_only_for_acting(monkeypatch):
+    import openai
+    from types import SimpleNamespace as NS
+    from authmem import calls
+    model = lambda system, user: 'let me see {"tool":"stop"}\n</think>\n\n{"tool":"go()","args":{}}'
+    fake_openai(monkeypatch, model)
+    calls.install()
+    monkeypatch.setattr(calls.LOG, "roomy", False)
+    trap = dict(subject=NS(), Message=None, prompts=None)
+    client = openai.OpenAI(base_url="http://127.0.0.1:1/v1", api_key="x")
+    for think in (False, True):
+        O.connect(trap, NS(reader="qwen3.8-27b", think=think), client)
+        model.requests, O.NOW.replies, O.NOW.turns, O.NOW.tokens = [], [], [], 0
+        got = trap["subject"].comp("s", [NS(to_api=lambda: {"role": "user", "content": "u"})], 400, 0.7)
+        sent = model.requests[0]
+        on = (sent.get("chat_template_kwargs") or sent["extra_body"]["chat_template_kwargs"])["enable_thinking"]
+        assert on is think and sent["max_tokens"] == (O.THINK_ROOM if think else 400)
+        assert not think or got == '{"tool":"go","args":{}}' and "let me see" in O.NOW.turns[0]["said"]
+
+
 def test_only_our_notes_are_swapped():
     shown = "- likes tea\n- old one\n- has a cat\n- old two\n- likes milk"
     assert O.swap(shown, ["old two", "old one"], ["new"]) == "- likes tea\n- new\n- has a cat\n- likes milk"

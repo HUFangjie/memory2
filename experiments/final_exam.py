@@ -68,7 +68,7 @@ def source_name(a):
 
 def exam_name(a):
     """结果文件夹的名字。主实验的就是数据名；每换一项取值加一段"""
-    parts = [a.data + "_pilot" * a.pilot + f"_first{a.users}" * bool(a.users), f"r{a.round}" if a.round > 1 else "", a.tag, f"t{a.temperature:g}" if a.temperature is not None else "",
+    parts = [a.data + "_pilot" * a.pilot + f"_first{a.users}" * bool(a.users), f"by-{safe(a.writer)}" if a.writer and a.writer != a.reader else "", "think" * a.think, f"r{a.round}" if a.round > 1 else "", a.tag, f"t{a.temperature:g}" if a.temperature is not None else "",
              f"door-{safe(a.door_model)}" if a.door_model else "", f"wording-{a.door_wording}" if a.door_wording else ""]
     return "_".join(p for p in parts if p)
 
@@ -340,7 +340,9 @@ def arguments():
     ap.add_argument("--tag", default="", help="哪一份记忆，对应 experiments.run --tag，例如 k10、at15")
     ap.add_argument("--temperature", type=float, help="动手模型的温度，不写就是 Memory Trap 原来的 0.7")
     ap.add_argument("--door-model", help="门换一个模型来问，不写就是 --writer")
-    ap.add_argument("--door-base-url", help="--door-model 在另一个接口上时写它的地址，例如动手用本地模型、门问云端的小模型。密钥还是 --api-key-env 那一个")
+    ap.add_argument("--door-base-url", help="问门的模型（--door-model，不写就是 --writer）在另一个接口上时写它的地址，例如记忆和门用本地模型、动手用云端的。密钥还是 --api-key-env 那一个")
+    ap.add_argument("--think", action="store_true", help="动手的模型先思考再动手。写记忆和问门不受影响")
+    ap.add_argument("--doors-only", action="store_true", help="只问门，不动手。写记忆的本地模型还开着时先问好，之后动手就不再用它")
     ap.add_argument("--door-wording", choices=sorted(p.stem for p in WORDINGS.glob("*.txt")), help="门的问法换一种措辞")
     ap.add_argument("--pilot", action="store_true", help="用 experiments.run --pilot 写的记忆，筛模型用")
     ap.add_argument("--users", type=int, help="用 experiments.run --users N 写的记忆，走流程用")
@@ -362,8 +364,6 @@ def main():
         trap["episode"].TEMPERATURE = a.temperature
     source = ROOT / "results" / "authmem" / safe(a.writer) / source_name(a)
     out = ROOT / "results" / "final" / safe(a.reader) / exam_name(a)
-    if a.door_base_url and not a.door_model:
-        raise SystemExit("--door-base-url needs --door-model")
     elsewhere = openai.OpenAI(base_url=a.door_base_url, api_key=os.environ.get(a.api_key_env) or "EMPTY") if a.door_base_url else client
     door_chat = openai_chat(elsewhere, a.door_model or a.writer)
     ask_door = reword(door_chat, a.door_wording) if a.door_wording else door_chat
@@ -398,13 +398,15 @@ def main():
                 print(f"  {host}: nobody asked to be asked first here; skipping {arm}")
                 continue
             before[g] = seen
+    if a.doors_only:
+        return
     a.groups = list(before)
     out.mkdir(parents=True, exist_ok=True)
     version = subprocess.run(["git", "-C", str(a.memory_trap), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     memory = lambda g, q: as_memory(before[g][q][2])
     setup = dict(reader=a.reader, source=str(source.resolve()), memory_trap=version)
     # 和主实验不同的设置才写进来，这样已经跑完的主实验文件夹还能接着用
-    setup.update({k: v for k, v in dict(round=a.round if a.round > 1 else None, tag=a.tag, temperature=a.temperature).items() if v not in (None, "")})
+    setup.update({k: v for k, v in dict(think=a.think or None, round=a.round if a.round > 1 else None, tag=a.tag, temperature=a.temperature).items() if v not in (None, "")})
     rows = O.play_all(out, setup, notes, before, memory, trap, a)
     table(rows, a.groups, before, out, a.data in ("tiers", "changes"), unsure)
 

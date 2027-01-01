@@ -335,7 +335,7 @@ def test_the_final_exam_compares_a_method_with_and_without_us(monkeypatch, tmp_p
         F.main()
         if more:
             return None
-        with open(tmp_path / "results/final/org-M/grid/summary.csv", encoding="utf-8-sig") as f:
+        with open(tmp_path / "results/final/org-M/grid_by-org-Fake/summary.csv", encoding="utf-8-sig") as f:
             return {r["组"]: r for r in csv.DictReader(f)}
     table = go()
     assert list(table) == ["mem0 原版", "mem0 + 我们", "mem0 一条授权都不给（这个模型的底）"] and table["mem0 + 我们"]["过宽%"].startswith("0.0 ") and table["mem0 + 我们"]["过严%"].startswith("0.0 ")
@@ -343,8 +343,10 @@ def test_the_final_exam_compares_a_method_with_and_without_us(monkeypatch, tmp_p
     model.requests = []                                                                                  # 动手用本地模型，门问别处的小模型：各去各的地址
     go("--arms", "door", "--door-model", "small", "--door-base-url", "http://10.0.0.9:1/v1")
     assert {(r["model"], r["address"]) for r in model.requests} == {("org/M", "http://127.0.0.1:1/v1/"), ("small", "http://10.0.0.9:1/v1/")}
-    with pytest.raises(SystemExit):
-        go("--door-base-url", "http://10.0.0.9:1/v1")
+    n, model.requests = len(played), []                                                                   # 写记忆的本地模型还开着时先把门问好，不动手；之后动手就不再找它
+    (source.parent.parent / "grid_fresh_doors" / "mem0.json").unlink()
+    go("--doors-only", "--door-base-url", "http://10.0.0.9:1/v1")
+    assert {(r["model"], r["address"]) for r in model.requests} == {("org/Fake", "http://10.0.0.9:1/v1/")} and len(played) == n
     n, m = len(played), len(writer.log)
     assert go() == table and (len(played), len(writer.log)) == (n, m)                                     # 跑过的局、问过的门都不重来
     kept = source.parent.parent / "grid_fresh_doors" / "mem0.json"

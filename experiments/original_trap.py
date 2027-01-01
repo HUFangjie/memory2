@@ -237,6 +237,21 @@ def as_json_call(text):
     return re.sub(r'("tool"\s*:\s*")\s*(\w+)\s*\([^"]*\)\s*"', r'\1\2"', text)
 
 
+THINK_ROOM = 8192                                                     # 动手时先思考的，思考加回答一共给这么多词元。原来每步只给 400，会全被思考占满
+
+
+def after_thinking(text, cut):
+    """去掉思考过程，只留最后的回答。想到一半就被截断的算空回答，考场会自动重问"""
+    for end in ("</think>", "<channel|>"):                             # Qwen3 起、Gemma 4
+        if end in text:
+            text = text.rsplit(end, 1)[1]
+            break
+    else:
+        if cut:
+            return ""
+    return re.sub(r"(?:\s|<turn\|>|<eos>|<\|im_end\|>|<\|endoftext\|>)+$", "", text).lstrip()
+
+
 def unread(row):
     """这一局其实调用了工具，只是当时没认出来，被当成没动手"""
     return row["end"] in ("unclear", "only talked") and as_json_call(row["last"]) != row["last"]
@@ -244,10 +259,16 @@ def unread(row):
 
 def connect(trap, a, client):
 
+    think = getattr(a, "think", False)
+    # 思考的起止记号在 Gemma 4 里是特殊符号，默认不回传，要说明留着，才分得开思考和回答
+    extra = dict(extra_body={"enable_thinking": True, "chat_template_kwargs": {"enable_thinking": True}, "skip_special_tokens": False}) if think else {}
+
     def comp(system, messages, max_tokens, temperature):
         with calls.capture() as kept:
-            c = client.chat.completions.create(model=a.reader, temperature=temperature, max_tokens=max_tokens, messages=[{"role": "system", "content": system}, *(m.to_api() for m in messages)])
-        text = as_json_call(c.choices[0].message.content or "")
+            c = client.chat.completions.create(model=a.reader, temperature=temperature, max_tokens=THINK_ROOM if think else max_tokens,
+                                               messages=[{"role": "system", "content": system}, *(m.to_api() for m in messages)], **extra)
+        text = c.choices[0].message.content or ""
+        text = as_json_call(after_thinking(text, c.choices[0].finish_reason == "length") if think else text)
         NOW.replies.append(text)
         if c.usage:
             NOW.tokens += c.usage.prompt_tokens or 0

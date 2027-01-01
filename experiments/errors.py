@@ -49,8 +49,9 @@ def main():
     ap.add_argument("--writer")
     ap.add_argument("--round", type=int, default=1)
     ap.add_argument("--tag", default="")
+    ap.add_argument("--think", action="store_true")
     a = ap.parse_args()
-    more = ["--memory-trap", "-", "--base-url", "-", "--data", a.data, "--reader", a.reader, "--writer", a.writer or a.reader, "--round", str(a.round), "--tag", a.tag]
+    more = ["--memory-trap", "-", "--base-url", "-", "--data", a.data, "--reader", a.reader, "--writer", a.writer or a.reader, "--round", str(a.round), "--tag", a.tag, *["--think"] * a.think]
     f = F.arguments().parse_args(more)
     source, out = F.ROOT / "results" / "authmem" / F.safe(f.writer) / F.source_name(f), F.ROOT / "results" / "final" / F.safe(f.reader) / F.exam_name(f)
     did = {}

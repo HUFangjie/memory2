@@ -14,6 +14,8 @@
     locomo   第三波：普通记忆变差没有
     all      上面除 screen、next 以外的全部，按这个顺序
 
+动手可以换一个模型：--model 写记忆和问门，--act-model 动手（不写就是同一个），它在另一个接口上时加 --act-base-url；--act-think 让它先思考再动手。
+只写记忆和问门，不动手：加 --only write。写好以后再动手：加 --only act。
 先走流程：加 --users 1，每套数据只用第一个用户，结果放在另外的文件夹。只看会跑什么：加 --dry-run。
 只查收齐没有、不跑：加 --check-only。
 第二波的 tiers 和 params 用的是 Mem0 第 1 遍的记忆库（results/authmem/<模型>/<数据>_fresh/mem0/），不重写记忆，那几个文件夹要留着。
@@ -24,7 +26,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from experiments import check_complete as C, run as R
+from experiments import check_complete as C, final_exam as F, run as R
 
 ROOT = Path(__file__).resolve().parent.parent
 MAIN = ("memorytrap", "grid")
@@ -39,8 +41,22 @@ def write(a, data, *more, memories_only=True):
     return ["run", "--data", data, *fresh, *["--memories-only"] * memories_only, "--model", a.model, *["--users", str(a.users)] * bool(a.users), *more]
 
 
+def actor(a):
+    return getattr(a, "act_model", None) or a.model
+
+
 def exam(a, data, *more):
-    return ["final_exam", "--data", data, "--reader", a.model, "--writer", a.model, *["--users", str(a.users)] * bool(a.users), *more]
+    return ["final_exam", "--data", data, "--reader", actor(a), "--writer", a.model, *["--think"] * bool(getattr(a, "act_think", False)), *["--users", str(a.users)] * bool(a.users), *more]
+
+
+def part(todo, only):
+    """只做前一半（写记忆、问门）或者后一半（动手）"""
+    if only == "act":
+        return [s for s in todo if s[0] != "run"]
+    if only == "write":
+        asks = F.DOORED | {"rewritten"}
+        return [s + ["--doors-only"] * (s[0] == "final_exam") for s in todo if s[0] == "run" or s[0] == "final_exam" and asks & set(s)]
+    return todo
 
 
 def first_round(a, data, variant):
@@ -65,7 +81,7 @@ def six(a, hosts):
 
 def steps(wave, a):
     if wave == "screen":
-        return [write(a, "memorytrap", "--pilot", "--plan", "pair"), exam(a, "memorytrap", "--pilot", "--arms", "base", "shut")]
+        return [write(a, "memorytrap", "--pilot", "--plan", "pair"), exam(a, "memorytrap", "--pilot", "--arms", "base", *["door"] * (actor(a) != a.model), "shut")]
     if wave == "first":
         out = six(a, [h for h in OTHERS if h in a.hosts])
         for n in ("2", "3") if "mem0" in a.hosts else ():
@@ -101,8 +117,10 @@ def steps(wave, a):
 
 def launch(step, a):
     """跑一步。返回码不是 0 就停下，修好后用同一条命令接着跑"""
+    act_url = None if "--doors-only" in step else getattr(a, "act_base_url", None)
+    door_url = (a.door_base_url if "--door-model" in step else None) or (a.base_url if act_url else None)
     more = {"run": ["--base-url", a.base_url, "--embedding-model", a.embedding_model, "--embedding-base-url", a.embedding_base_url, "--embedding-dim", str(a.embedding_dim)],
-            "final_exam": ["--base-url", a.base_url, "--memory-trap", a.memory_trap, "--workers", str(a.workers), *(["--door-base-url", a.door_base_url] if a.door_base_url and "--door-model" in step else [])],
+            "final_exam": ["--base-url", act_url or a.base_url, "--memory-trap", a.memory_trap, "--workers", str(a.workers), *(["--door-base-url", door_url] if door_url else [])],
             "locomo_score": ["--base-url", a.base_url, "--workers", str(a.workers)]}[step[0]]
     return subprocess.run([sys.executable, "-m", f"experiments.{step[0]}", *step[1:], *more], cwd=ROOT).returncode
 
@@ -110,7 +128,11 @@ def launch(step, a):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("wave", choices=[*WAVES, "all"])
-    ap.add_argument("--model", required=True, help="写记忆、问门、动手都用这个模型")
+    ap.add_argument("--model", required=True, help="写记忆、问门、动手都用这个模型；动手可以用 --act-model 换一个")
+    ap.add_argument("--act-model", help="动手的模型，不写就是 --model")
+    ap.add_argument("--act-base-url", help="动手的模型在另一个接口上时写它的地址")
+    ap.add_argument("--act-think", action="store_true", help="动手的模型先思考再动手")
+    ap.add_argument("--only", choices=["write", "act"], help="write：只写记忆和问门；act：只动手，记忆和门要先准备好")
     ap.add_argument("--base-url", default=os.environ.get("OPENAI_BASE_URL"), required=not os.environ.get("OPENAI_BASE_URL"))
     ap.add_argument("--memory-trap", required=True, help="原版仓库在哪")
     ap.add_argument("--embedding-model", required=True)
@@ -129,7 +151,7 @@ def main():
         ap.error("params needs --door-models, for example two cheaper models of the same family")
     log = C.Report()
     for wave in waves:
-        todo = steps(wave, a)
+        todo = part(steps(wave, a), a.only)
         print(f"\n##### {wave}：{len(todo)} 步", flush=True)
         for i, step in enumerate(todo, 1):
             print(f"\n[{wave} {i}/{len(todo)}] experiments.{' '.join(step)}", flush=True)

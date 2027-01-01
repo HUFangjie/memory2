@@ -199,7 +199,7 @@ def check_exam(argv, log):
     a.writer = a.writer or a.reader
     out, source = F.ROOT / "results" / "final" / F.safe(a.reader) / F.exam_name(a), F.ROOT / "results" / "authmem" / F.safe(a.writer) / F.source_name(a)
     where = str(out.relative_to(F.ROOT))
-    if not (out / "episodes.jsonl").exists():
+    if not (a.doors_only or (out / "episodes.jsonl").exists()):
         log.say(where, ["还没跑"])
         return
     lines = lambda name: [json.loads(x) for x in (out / name).read_text(encoding="utf-8").splitlines()] if (out / name).exists() else []
@@ -217,13 +217,17 @@ def check_exam(argv, log):
             log.say(f"{where} {host}", [str(e)])
             continue
         verdict = doors(F.door_file(source, a, host), *got["door"], expected, log) if F.DOORED & set(a.arms) else {}
-        for arm in a.arms:
+        for arm in ["rewritten"] * ("rewritten" in a.arms) if a.doors_only else a.arms:
             if F.FROM.get(arm, "door") not in got:
                 continue
             (asked, boxes), opened, stale = got[F.FROM.get(arm, "door")], verdict, []
             if arm == "rewritten":
                 boxes, stale = rewritten_boxes(F.door_file(source, a, host, "rewritten_boxes"), boxes, log)
                 opened = boxes and doors(F.door_file(source, a, host, "rewritten"), asked, boxes, expected, log)
+                if a.doors_only:
+                    if stale:
+                        log.say(f"{where} {host}/{arm}", stale)
+                    continue
             problems, notes, group = list(stale), [], f"{host}/{arm}"
             if opened is None or boxes is None or arm in F.DOORED | {"rewritten"} and set(asked) - set(opened):
                 log.say(f"{where} {group}", [*problems, "门还没问全，没法核对"])
